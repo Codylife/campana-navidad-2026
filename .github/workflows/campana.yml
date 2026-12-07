@@ -1,0 +1,64 @@
+# Campaña de Navidad 2026 a asociaciones (asociaciones@codylife.net, Zoho Europa).
+#
+# · No envía nada mientras el fichero estado/autorizado no diga «si».
+# · Contactos y registro viven CIFRADOS en la carpeta estado/; la clave es el secreto CAMPANA_CLAVE.
+#   En este log solo salen recuentos, nunca direcciones.
+# · Solo se lanza por horario o a mano: nunca desde un pull request (una copia del repositorio
+#   no recibe los secretos).
+# · Para pararla: Actions → este workflow → «…» → Disable workflow.
+#
+# GitHub programa en UTC. En diciembre España es UTC+1: 09:00 UTC = 10:00. El script nunca empieza
+# antes de las 10:00 de España ni empieza un correo después de las 20:00.
+name: Campaña Navidad 2026
+
+on:
+  schedule:
+    - cron: '0 9 * * 1-5'     # 10:00 en España: la tanda del día
+    - cron: '30 15 * * 1-5'   # 16:30: sigue solo si la primera no llegó al cupo
+  workflow_dispatch:
+    inputs:
+      orden:
+        description: 'estado (recuentos) · buzon (leer rebotes y bajas) · dia (envío del día) · reanudar (quitar una parada)'
+        type: choice
+        options: [estado, buzon, dia, reanudar]
+        default: estado
+
+permissions:
+  contents: write
+
+concurrency:
+  group: campana
+  cancel-in-progress: false
+
+jobs:
+  campana:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ejecutar
+        env:
+          ZOHO_APP_PASSWORD: ${{ secrets.ZOHO_APP_PASSWORD }}
+          CAMPANA_CLAVE: ${{ secrets.CAMPANA_CLAVE }}
+          CAMPANA_AVISOS_A: ${{ secrets.CAMPANA_AVISOS_A }}
+          CAMPANA_ESTADO: ${{ github.workspace }}/estado
+          CAMPANA_GIT_PUSH: '1'
+        run: |
+          if [ -z "$ZOHO_APP_PASSWORD" ] || [ -z "$CAMPANA_CLAVE" ] || [ -z "$CAMPANA_AVISOS_A" ]; then
+            echo "Faltan secretos (ZOHO_APP_PASSWORD, CAMPANA_CLAVE o CAMPANA_AVISOS_A): no se hace nada."
+            exit 1
+          fi
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python3 campana.py "${{ inputs.orden || 'dia' }}"
+
+      - name: Guardar el estado (también si el paso anterior falló o se canceló)
+        if: always()
+        run: |
+          git config user.name  'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add estado
+          git diff --cached --quiet || git commit -q -m "estado (final de ejecución)"
+          for i in 1 2 3; do git push -q && exit 0; sleep 5; done
+          echo "NO SE PUDO GUARDAR EL ESTADO: no relances la campaña sin revisarlo." && exit 1

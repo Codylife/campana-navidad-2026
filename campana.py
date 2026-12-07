@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""Campaña de Navidad 2026 a asociaciones, desde asociaciones@codylife.net (Zoho Europa).
+
+Ver README.md. Resumen de las órdenes:
+
+  importar <carpeta_csv>   Crea contactos.csv.enc a partir de DIA1…DIA8 (solo en local).
+  prueba <plantilla> <destino>...   Envía un correo de prueba a direcciones dadas (no toca el estado).
+  dia                      El envío del día: cupo según el calendario, pausas, buzón y paradas.
+  buzon                    Solo lee el buzón y actualiza rebotes/bajas.
+  estado                   Recuentos (nunca direcciones).
+  reanudar                 Quita una parada automática (decisión del responsable).
+
+Reglas que este fichero garantiza:
+  · Un correo por asociación, con un solo destinatario en el To. Nunca copia oculta.
+  · Nada a asociaciones si el fichero `autorizado` del estado no dice exactamente «si».
+  · Rebotes, bajas y respuestas humanas no vuelven a recibir nada (lista de supresión).
+  · Se para sola si los rebotes del día pasan del 5 % o si Zoho rechaza envíos, y avisa.
+  · La contraseña y la clave nunca se imprimen; los contactos y el registro solo existen
+    cifrados en disco (se descifran en memoria).
+  · En la salida (logs de GitHub Actions) solo hay recuentos, nunca direcciones.
+
+La dirección que recibe los avisos NO está escrita aquí: se lee de CAMPANA_AVISOS_A.
+"""
+import csv
+import datetime as dt
+import email
+import email.policy
+import imaplib
+import io
+import json
+import os
+import random
+import re
+import smtplib
+import ssl
+import subprocess
+import sys
+import time
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid, parseaddr
+from zoneinfo import ZoneInfo
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+REMITE = 'asociaciones@codylife.net'
+DE = 'Codylife <asociaciones@codylife.net>'
+ASUNTO = '¿Llevan vuestros socios identificación de emergencia?'
+SMTP_HOST, SMTP_PUERTO = 'smtppro.zoho.eu', 465
+IMAP_HOST, IMAP_PUERTO = 'imappro.zoho.eu', 993
+TZ = ZoneInfo('Europe/Madrid')
+
+# Calendario (decidido el 07/12/2026). Solo laborables, desde las 10:00 de España.
+CUPO_FIJO = {dt.date(2026, 12, 9): 20, dt.date(2026, 12, 10): 50, dt.date(2026, 12, 11): 100}
+CUPO_DESDE = dt.date(2026, 12, 14)
+CUPO_NORMAL = 150
+ULTIMO_DIA = dt.date(2027, 1, 7)       # el cupón NAVIDAD20 caduca el 8/01
+HORA_INICIO = dt.time(10, 0)
+HORA_TOPE = dt.time(20, 0)             # no se empieza un correo después de esta hora
+PAUSA = (30, 90)                       # segundos, aleatoria entre correos
+LIMITE_TANDA_MIN = 330                 # 5 h 30 min: el trabajo de Actions muere a las 6 h
+UMBRAL_REBOTES = 0.05
+MINIMO_DENOMINADOR = 20                # con pocos envíos, 1 rebote no es un 50 %
+CADA_N_BUZON = 10                      # leer el buzón y guardar el estado cada N envíos
+FESTIVOS = {dt.date(2026, 12, 25), dt.date(2027, 1, 1), dt.date(2027, 1, 6)}
+
+EN_ACTIONS = os.environ.get('GITHUB_ACTIONS') == 'true'
+
+
+class Parada(Exception):
+    """Algo exige parar la campaña entera hasta que se reanude a mano."""
+
+
+# ─── Secretos y cifrado ────────────────────────────────────────────────────────────────────
+
+def contrasena_zoho():
+    v = os.environ.get('ZOHO_APP_PASSWORD')
+    if v:
+        return v.strip()
+    ruta = os.path.expanduser(os.environ.get('ZOHO_PW_FILE', '~/.pw/zoho'))
+    with open(ruta, encoding='utf-8') as f:
+        return f.read().strip()
+
+
+def _clave_env():
+    """openssl lee la clave de una variable de entorno: nunca va en la línea de órdenes."""
+    if not os.environ.get('CAMPANA_CLAVE'):
+        ruta = os.path.expanduser(os.environ.get('CAMPANA_CLAVE_FILE', '~/.pw/campana-asociaciones'))
+        with open(ruta, encoding='utf-8') as f:
+            os.environ['CAMPANA_CLAVE'] = f.read().strip()
+    return os.environ
+
+
+OPENSSL = ['openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-iter', '200000', '-pass', 'env:CAMPANA_CLAVE']
+
+
+def dir_estado():
+    return os.environ.get('CAMPANA_ESTADO', os.path.join(AQUI, 'estado'))
+
+
+def leer_cifrado(nombre):
+    ruta = os.path.join(dir_estado(), nombre + '.enc')
+    if not os.path.exists(ruta):
+        return None
+    r = subprocess.run(OPENSSL + ['-d', '-in', ruta], capture_output=True, env=_clave_env())
+    if r.returncode != 0:
+        raise SystemExit(f'No se pudo descifrar {nombre}.enc (¿clave equivocada?)')
+    return r.stdout.decode('utf-8')
+
+
+def escribir_cifrado(nombre, texto):
+    os.makedirs(dir_estado(), exist_ok=True)
+    ruta = os.path.join(dir_estado(), nombre + '.enc')
+    tmp = ruta + '.tmp'
+    r = subprocess.run(OPENSSL + ['-salt', '-out', tmp], input=texto.encode('utf-8'),
+                       capture_output=True, env=_clave_env())
+    if r.returncode != 0:
+        raise SystemExit(f'No se pudo cifrar {nombre}')
+    os.replace(tmp, ruta)
+
+
+def leer_csv(nombre):
+    t = leer_cifrado(nombre)
+    return list(csv.DictReader(io.StringIO(t))) if t else []
+
+
+def escribir_csv(nombre, filas, campos):
+    b = io.StringIO()
+    w = csv.DictWriter(b, fieldnames=campos, lineterminator='\n')
+    w.writeheader()
+    w.writerows(filas)
+    escribir_cifrado(nombre, b.getvalue())
+
+
+C_CONTACTOS = ['orden', 'email', 'nombre', 'tema', 'provincia', 'plantilla', 'fichero']
+C_REGISTRO = ['fecha_hora', 'dia', 'email', 'plantilla', 'resultado', 'detalle']
+C_SUPRESION = ['email', 'motivo', 'fecha_hora']
+
+
+class Estado:
+    def __init__(self):
+        self.contactos = leer_csv('contactos')
+        self.registro = leer_csv('registro')
+        self.supresion = leer_csv('supresion')
+        t = leer_cifrado('control')
+        self.control = json.loads(t) if t else {'parado': False, 'motivo': '', 'uidvalidity': None,
+                                                 'ultimo_uid': 0, 'automaticas': 0}
+
+    def guardar(self):
+        escribir_csv('registro', self.registro, C_REGISTRO)
+        escribir_csv('supresion', self.supresion, C_SUPRESION)
+        escribir_cifrado('control', json.dumps(self.control, ensure_ascii=False, indent=1))
+        persistir()
+
+    def suprimidos(self):
+        return {s['email'] for s in self.supresion}
+
+    def suprimir(self, correo, motivo):
+        correo = correo.lower()
+        if correo not in self.suprimidos():
+            self.supresion.append({'email': correo, 'motivo': motivo, 'fecha_hora': ahora().isoformat(timespec='seconds')})
+            return True
+        return False
+
+    def ya_tratados(self):
+        """Direcciones a las que ya se intentó enviar (enviado o rechazado): no se repiten nunca."""
+        return {r['email'] for r in self.registro if r['resultado'] in ('enviado', 'rechazado')}
+
+    def enviados(self):
+        return {r['email']: r['dia'] for r in self.registro if r['resultado'] in ('enviado', 'rechazado')}
+
+    def pendientes(self):
+        quitar = self.ya_tratados() | self.suprimidos()
+        return [c for c in sorted(self.contactos, key=lambda c: int(c['orden'])) if c['email'] not in quitar]
+
+    def hechos_hoy(self, dia):
+        return sum(1 for r in self.registro if r['dia'] == dia.isoformat() and r['resultado'] in ('enviado', 'rechazado'))
+
+    def rebotes_de(self, dia):
+        """Rebotes (por buzón o rechazados por Zoho) de los envíos de ese día, y cuántos se intentaron."""
+        d = dia.isoformat()
+        intentados = {r['email'] for r in self.registro if r['dia'] == d and r['resultado'] in ('enviado', 'rechazado')}
+        rebotes = {s['email'] for s in self.supresion if s['motivo'] in ('rebote', 'rechazo')} & intentados
+        return len(rebotes), len(intentados)
+
+
+def persistir():
+    """En Actions, sube el estado cifrado a su rama para que un corte no provoque reenvíos."""
+    if os.environ.get('CAMPANA_GIT_PUSH') != '1':
+        return
+    d = dir_estado()
+
+    def run(*a):
+        return subprocess.run(['git', '-C', d, *a], capture_output=True)
+    run('add', '-A', '.')
+    if run('diff', '--cached', '--quiet').returncode != 0:
+        run('commit', '-q', '-m', f'estado {ahora():%Y-%m-%d %H:%M}')
+    for _ in range(3):
+        if run('push', '-q').returncode == 0:
+            return
+        time.sleep(5)
+    print('AVISO: no se pudo subir el estado a GitHub (se reintenta al final).')
+
+
+def ahora():
+    return dt.datetime.now(TZ)
+
+
+# ─── Composición y envío ───────────────────────────────────────────────────────────────────
+
+def componer(destino, plantilla):
+    html = open(os.path.join(AQUI, f'correo-{plantilla}.html'), encoding='utf-8').read()
+    texto = open(os.path.join(AQUI, f'correo-{plantilla}.txt'), encoding='utf-8').read()
+    m = EmailMessage()
+    m['From'] = DE
+    m['To'] = destino                     # un único destinatario, siempre
+    m['Reply-To'] = REMITE
+    m['Subject'] = ASUNTO
+    m['Date'] = formatdate(localtime=True)
+    m['Message-ID'] = make_msgid(domain='codylife.net')
+    m['List-Unsubscribe'] = f'<mailto:{REMITE}?subject=BAJA>'
+    m.set_content(texto)
+    m.add_alternative(html, subtype='html')
+    return m
+
+
+def conectar_smtp():
+    s = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PUERTO, timeout=60, context=ssl.create_default_context())
+    s.login(REMITE, contrasena_zoho())
+    return s
+
+
+def enviar_uno(destino, plantilla):
+    """Devuelve ('enviado'|'rechazado', detalle). Lanza Parada si Zoho no deja enviar."""
+    m = componer(destino, plantilla)
+    ultimo = None
+    for intento in (1, 2):
+        try:
+            with conectar_smtp() as s:
+                s.send_message(m, from_addr=REMITE, to_addrs=[destino])
+            return 'enviado', ''
+        except smtplib.SMTPRecipientsRefused as e:
+            codigo = next(iter(e.recipients.values()))[0] if e.recipients else 0
+            return 'rechazado', f'destinatario rechazado {codigo}'
+        except smtplib.SMTPAuthenticationError as e:
+            raise Parada(f'Zoho rechaza el inicio de sesión ({e.smtp_code})')
+        except smtplib.SMTPSenderRefused as e:
+            raise Parada(f'Zoho rechaza el remitente ({e.smtp_code})')
+        except smtplib.SMTPResponseException as e:
+            ultimo = f'Zoho rechaza el envío ({e.smtp_code})'
+            if not (400 <= e.smtp_code < 500):
+                raise Parada(ultimo)
+        except (smtplib.SMTPException, OSError) as e:
+            ultimo = f'fallo de conexión con Zoho ({type(e).__name__})'
+        if intento == 1:
+            time.sleep(30)
+    raise Parada(ultimo)
+
+
+def avisar(asunto, cuerpo):
+    """Aviso al responsable. Si ni eso se puede mandar, el proceso acaba en error y GitHub avisa."""
+    destino = os.environ.get('CAMPANA_AVISOS_A', '').strip()
+    if not destino:
+        print(f'SIN DESTINO DE AVISOS (CAMPANA_AVISOS_A vacía): {asunto}')
+        return False
+    m = EmailMessage()
+    m['From'] = DE
+    m['To'] = destino
+    m['Subject'] = f'[Campaña asociaciones] {asunto}'
+    m['Date'] = formatdate(localtime=True)
+    m['Message-ID'] = make_msgid(domain='codylife.net')
+    m.set_content(cuerpo + '\n\n— campana-navidad-2026/campana.py')
+    try:
+        with conectar_smtp() as s:
+            s.send_message(m)
+        print(f'Aviso enviado: {asunto}')
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f'NO SE PUDO ENVIAR EL AVISO ({type(e).__name__}): {asunto}')
+        return False
+
+
+# ─── Lectura del buzón ─────────────────────────────────────────────────────────────────────
+
+RE_AUTO_ASUNTO = re.compile(
+    r'fuera de (la )?oficina|out of (the )?office|auto.?reply|autorespuesta|respuesta autom[aá]tica|'
+    r'automatic reply|r[ée]ponse automatique|resposta autom[aàá]tica|'
+    r'vacaciones|ausente|absent|abwesenheit|automatische antwort', re.I)
+RE_REBOTE_ASUNTO = re.compile(
+    r'undeliver|delivery status notification \(failure\)|delivery failure|'
+    r'mail delivery (failed|failure|subsystem)|returned mail|failure notice|no se (ha )?pod(i|í)do entregar|'
+    r'no entregado|error de entrega|non remis|nicht zustellbar', re.I)
+RE_RETRASO = re.compile(r'delay|retras|warning', re.I)
+RE_CORREO = re.compile(r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}')
+RE_CITA = re.compile(r'^(>|-{2,}\s*(original|mensaje original)|_{5,}|el .{0,80} escribi[oó]|on .{0,80} wrote|'
+                     r'de:\s|from:\s|enviado el:|sent:\s)', re.I)
+
+
+def _contenido(p):
+    try:
+        c = p.get_content()
+    except Exception:  # noqa: BLE001
+        c = (p.get_payload(decode=True) or b'').decode('utf-8', 'replace')
+    if isinstance(c, bytes):
+        c = c.decode('utf-8', 'replace')
+    return str(c)
+
+
+def texto_de(msg):
+    partes = []
+    for p in msg.walk():
+        ct = p.get_content_type()
+        if p.get_content_maintype() == 'multipart' or ct == 'message/rfc822':
+            continue
+        if ct == 'message/delivery-status':
+            partes.append(str(p))
+        elif ct in ('text/plain', 'text/html', 'text/rfc822-headers'):
+            c = _contenido(p)
+            partes.append(re.sub(r'<[^>]+>', ' ', c) if ct == 'text/html' else c)
+    for p in msg.walk():
+        if p.get_content_type() == 'message/rfc822':
+            partes.append(str(p))
+    return '\n'.join(partes)
+
+
+def texto_propio(msg):
+    """Lo que escribió quien responde, sin la cita de nuestro correo (que también dice BAJA)."""
+    cuerpo = None
+    for p in msg.walk():
+        if p.get_content_type() == 'text/plain':
+            cuerpo = _contenido(p)
+            break
+    if cuerpo is None:
+        for p in msg.walk():
+            if p.get_content_type() == 'text/html':
+                cuerpo = re.sub(r'<br\s*/?>|</p>|</div>', '\n', _contenido(p), flags=re.I)
+                cuerpo = re.sub(r'<blockquote.*', '', cuerpo, flags=re.S | re.I)
+                cuerpo = re.sub(r'<[^>]+>', ' ', cuerpo)
+                break
+    lineas = []
+    for l in str(cuerpo or '').splitlines():
+        if RE_CITA.match(l.strip()):
+            break
+        lineas.append(l)
+    return '\n'.join(lineas)
+
+
+def clasificar(msg, conocidos):
+    """('rebote'|'automatica'|'baja'|'respuesta'|'otro', [correos])
+
+    `conocidos` = direcciones a las que se ha intentado enviar: solo esas cuentan.
+    """
+    de = parseaddr(str(msg.get('From', '')))[1].lower()
+    asunto = str(msg.get('Subject', ''))
+    es_dsn = msg.get_content_type() == 'multipart/report' and \
+        'delivery-status' in str(msg.get('Content-Type', '')).lower()
+    de_sistema = re.match(r'(mailer-daemon|postmaster|mail-daemon|mailerdaemon)@', de) is not None
+
+    if es_dsn or de_sistema or RE_REBOTE_ASUNTO.search(asunto):
+        fallidos, retrasados = set(), False
+        if es_dsn:
+            for p in msg.walk():
+                if p.get_content_type() == 'message/delivery-status':
+                    bloques = p.get_payload() if isinstance(p.get_payload(), list) else []
+                    for b in bloques:
+                        accion = str(b.get('Action', '')).lower()
+                        rcpt = str(b.get('Final-Recipient', '') or b.get('Original-Recipient', ''))
+                        if accion.startswith('failed'):
+                            fallidos |= {x.lower() for x in RE_CORREO.findall(rcpt)}
+                        elif accion.startswith('delayed'):
+                            retrasados = True
+            if not fallidos and retrasados:
+                return 'otro', []
+        for h in msg.get_all('X-Failed-Recipients', []) or []:
+            fallidos |= {x.lower() for x in RE_CORREO.findall(str(h))}
+        if not fallidos:
+            if RE_RETRASO.search(asunto) and not RE_REBOTE_ASUNTO.search(asunto):
+                return 'otro', []
+            fallidos = {x.lower() for x in RE_CORREO.findall(texto_de(msg))}
+        fallidos &= conocidos
+        return ('rebote', sorted(fallidos)) if fallidos else ('otro', [])
+
+    auto = str(msg.get('Auto-Submitted', 'no')).strip().lower()
+    if auto not in ('', 'no') or msg.get('X-Autoreply') or msg.get('X-Autorespond') \
+            or str(msg.get('Precedence', '')).strip().lower() in ('auto_reply', 'bulk', 'junk', 'list') \
+            or RE_AUTO_ASUNTO.search(asunto):
+        return 'automatica', []
+
+    if de in conocidos:
+        quien = [de]
+    else:
+        # Responde otra dirección de la asociación: se busca la nuestra en lo que cita.
+        quien = sorted({x.lower() for x in RE_CORREO.findall(texto_de(msg))} & conocidos)
+        if not quien:
+            return 'otro', []
+    propio = texto_propio(msg) + '\n' + asunto
+    if re.search(r'\bbaja\b', propio, re.I):
+        return 'baja', quien
+    return 'respuesta', quien   # dudosa: cuenta como baja (decisión del responsable)
+
+
+def leer_buzon(est):
+    """Procesa los correos nuevos (en solo lectura: no los marca como leídos). Devuelve recuentos."""
+    conocidos = set(est.enviados())
+    cuenta = {'rebote': 0, 'baja': 0, 'respuesta': 0, 'automatica': 0, 'otro': 0, 'nuevos_suprimidos': 0}
+    im = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PUERTO, ssl_context=ssl.create_default_context())
+    try:
+        im.login(REMITE, contrasena_zoho())
+        im.select('INBOX', readonly=True)
+        _, v = im.response('UIDVALIDITY')
+        uidvalidity = v[0].decode() if v and v[0] else None
+        desde = est.control.get('ultimo_uid', 0) if est.control.get('uidvalidity') == uidvalidity else 0
+        _, datos = im.uid('search', None, f'UID {desde + 1}:*')
+        uids = [int(u) for u in datos[0].split() if int(u) > desde]
+        for uid in uids:
+            _, d = im.uid('fetch', str(uid), '(BODY.PEEK[])')
+            crudo = next((x[1] for x in d if isinstance(x, tuple)), None)
+            if crudo:
+                msg = email.message_from_bytes(crudo, policy=email.policy.default)
+                clase, quienes = clasificar(msg, conocidos)
+                cuenta[clase] += 1
+                motivo = {'rebote': 'rebote', 'baja': 'baja', 'respuesta': 'respuesta'}.get(clase)
+                for q in quienes:
+                    if motivo and est.suprimir(q, motivo):
+                        cuenta['nuevos_suprimidos'] += 1
+            est.control['ultimo_uid'] = max(est.control.get('ultimo_uid', 0), uid)
+        est.control['uidvalidity'] = uidvalidity
+        est.control['automaticas'] = est.control.get('automaticas', 0) + cuenta['automatica']
+    finally:
+        try:
+            im.logout()
+        except Exception:  # noqa: BLE001
+            pass
+    return cuenta
+
+
+# ─── Calendario ────────────────────────────────────────────────────────────────────────────
+
+def cupo(dia):
+    if dia.weekday() >= 5 or dia in FESTIVOS or dia > ULTIMO_DIA:
+        return 0
+    if dia in CUPO_FIJO:
+        return CUPO_FIJO[dia]
+    return CUPO_NORMAL if dia >= CUPO_DESDE else 0
+
+
+def ultimo_dia_con_envios(est, antes_de):
+    dias = sorted({r['dia'] for r in est.registro
+                   if r['resultado'] in ('enviado', 'rechazado') and r['dia'] < antes_de.isoformat()})
+    return dt.date.fromisoformat(dias[-1]) if dias else None
+
+
+def supera_umbral(reb, total):
+    return reb / max(total, MINIMO_DENOMINADOR) > UMBRAL_REBOTES
+
+
+# ─── Órdenes ───────────────────────────────────────────────────────────────────────────────
+
+def parar(est, motivo, resumen=''):
+    est.control['parado'] = True
+    est.control['motivo'] = motivo
+    est.control['parado_el'] = ahora().isoformat(timespec='seconds')
+    est.guardar()
+    ok = avisar('PARADA: ' + motivo,
+                f'La campaña se ha parado sola.\n\nMotivo: {motivo}\n\n{resumen}\n\n'
+                'No se enviará nada más hasta que se reanude a mano (orden «reanudar»).\n'
+                'Revisa el buzón de asociaciones@codylife.net.')
+    print(f'PARADA: {motivo}')
+    raise SystemExit(0 if ok else 2)
+
+
+def autorizado():
+    ruta = os.path.join(dir_estado(), 'autorizado')
+    return os.path.exists(ruta) and open(ruta, encoding='utf-8').read().strip() == 'si'
+
+
+def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=None):
+    """`enviar`, `dormir` y `leer` se sustituyen solo en las pruebas (pruebas.py)."""
+    enviar = enviar or enviar_uno
+    leer = leer or leer_buzon
+    est = Estado()
+    hoy = dt.date.fromisoformat(os.environ['CAMPANA_DIA']) if os.environ.get('CAMPANA_DIA') else ahora().date()
+    if not autorizado():
+        print('Campaña NO autorizada (el fichero «autorizado» no dice «si»): no se envía nada.')
+        return
+    if est.control.get('parado'):
+        print(f'Campaña parada desde {est.control.get("parado_el")}: {est.control.get("motivo")}. No se envía nada.')
+        return
+    objetivo = cupo(hoy)
+    falta = max(0, objetivo - est.hechos_hoy(hoy))
+    if maximo is not None:
+        falta = min(falta, maximo)
+    print(f'Día {hoy}: cupo {objetivo}, ya hechos {est.hechos_hoy(hoy)}, a enviar ahora {falta}.')
+
+    print('Buzón:', json.dumps(leer(est), ensure_ascii=False))
+    est.guardar()
+    previo = ultimo_dia_con_envios(est, hoy)
+    if previo:
+        reb, tot = est.rebotes_de(previo)
+        if supera_umbral(reb, tot):
+            parar(est, f'rebotes del {previo:%d/%m}: {reb} de {tot}', resumen_texto(est))
+    if falta == 0:
+        return
+
+    pend = est.pendientes()
+    if not pend:
+        print('No quedan contactos pendientes: la campaña ha terminado.')
+        if not est.control.get('fin_avisado'):
+            est.control['fin_avisado'] = True
+            est.guardar()
+            avisar('Campaña terminada', resumen_texto(est))
+        return
+
+    if not simular and ahora().time() < HORA_INICIO:      # el cron va en UTC: nunca antes de las 10:00
+        espera = (dt.datetime.combine(hoy, HORA_INICIO, TZ) - ahora()).total_seconds()
+        if espera > 3600:
+            print('Demasiado pronto: no se envía.')
+            return
+        dormir(max(0, espera))
+
+    inicio = time.monotonic()
+    enviados_ahora = rechazos_seguidos = 0
+    lote = pend[:falta]
+    for i, c in enumerate(lote, 1):
+        if not simular and (ahora().time() >= HORA_TOPE or (time.monotonic() - inicio) / 60 > LIMITE_TANDA_MIN):
+            print('Fin de tanda por hora o duración: lo sigue la tanda siguiente.')
+            break
+        try:
+            res, det = enviar(c['email'], c['plantilla'])
+        except Parada as p:
+            parar(est, str(p), resumen_texto(est, hoy))
+        est.registro.append({'fecha_hora': ahora().isoformat(timespec='seconds'), 'dia': hoy.isoformat(),
+                             'email': c['email'], 'plantilla': c['plantilla'], 'resultado': res, 'detalle': det})
+        if res == 'rechazado':
+            est.suprimir(c['email'], 'rechazo')
+            rechazos_seguidos += 1
+            if rechazos_seguidos >= 2:
+                parar(est, 'Zoho rechaza destinatarios seguidos (2)', resumen_texto(est, hoy))
+        else:
+            rechazos_seguidos = 0
+            enviados_ahora += 1
+        if i % CADA_N_BUZON == 0 or i == len(lote):
+            leer(est)
+            est.guardar()
+            reb, tot = est.rebotes_de(hoy)
+            print(f'  {tot} intentados hoy, {reb} rebotes')
+            if supera_umbral(reb, tot):
+                parar(est, f'rebotes de hoy: {reb} de {tot}', resumen_texto(est, hoy))
+        if i < len(lote):
+            dormir(random.uniform(*PAUSA))
+    est.guardar()
+    print(f'Tanda terminada: {enviados_ahora} enviados ahora.')
+    if est.hechos_hoy(hoy) >= objetivo or not est.pendientes():
+        avisar(f'Resumen del {hoy:%d/%m}', resumen_texto(est, hoy))
+
+
+def resumen_texto(est, dia=None):
+    motivos = {}
+    for s in est.supresion:
+        motivos[s['motivo']] = motivos.get(s['motivo'], 0) + 1
+    lineas = []
+    if dia:
+        reb, tot = est.rebotes_de(dia)
+        lineas.append(f'Hoy ({dia:%d/%m}): {tot} intentados, {reb} rebotes conocidos por ahora.')
+    lineas += [f'Total enviados: {sum(1 for r in est.registro if r["resultado"] == "enviado")} de {len(est.contactos)} contactos.',
+               f'Pendientes: {len(est.pendientes())}.',
+               f'Rebotes: {motivos.get("rebote", 0) + motivos.get("rechazo", 0)} · Bajas (BAJA): {motivos.get("baja", 0)} · '
+               f'Respuestas de personas (dudosas, tratadas como baja): {motivos.get("respuesta", 0)}.',
+               f'Respuestas automáticas (no cuentan como baja): {est.control.get("automaticas", 0)}.',
+               'Las respuestas de personas pueden ser interés: léelas en el buzón.']
+    return '\n'.join(lineas)
+
+
+def orden_buzon():
+    est = Estado()
+    c = leer_buzon(est)
+    est.guardar()
+    print('Buzón:', json.dumps(c, ensure_ascii=False))
+
+
+def orden_estado():
+    est = Estado()
+    print(resumen_texto(est, ahora().date()))
+    print('Autorizada:', autorizado(), '· Parada:', est.control.get('parado'), est.control.get('motivo', ''))
+    dias = {}
+    for r in est.registro:
+        dias.setdefault(r['dia'], {}).setdefault(r['resultado'], 0)
+        dias[r['dia']][r['resultado']] += 1
+    for d in sorted(dias):
+        print(' ', d, dias[d])
+
+
+def orden_reanudar():
+    est = Estado()
+    est.control.update(parado=False, motivo='', reanudado_el=ahora().isoformat(timespec='seconds'))
+    est.guardar()
+    print('Campaña reanudada.')
+
+
+def orden_importar(carpeta):
+    def n(f):
+        return int(re.match(r'DIA(\d+)', f).group(1))
+    ficheros = sorted((f for f in os.listdir(carpeta) if re.match(r'DIA\d+.*\.csv$', f)), key=n)
+    filas, vistos = [], set()
+    for f in ficheros:
+        plantilla = 'ninos' if 'ninos' in f.lower() else 'general'
+        with open(os.path.join(carpeta, f), encoding='utf-8') as fh:
+            for r in csv.DictReader(fh):
+                e = r['email'].strip().lower()
+                if not RE_CORREO.fullmatch(e) or e in vistos:
+                    raise SystemExit(f'{f}: dirección inválida o repetida (fila {len(filas) + 1})')
+                vistos.add(e)
+                filas.append({'orden': len(filas) + 1, 'email': e, 'nombre': r.get('nombre', ''), 'tema': r.get('tema', ''),
+                              'provincia': r.get('provincia', ''), 'plantilla': plantilla, 'fichero': f})
+    escribir_csv('contactos', filas, C_CONTACTOS)
+    por = {}
+    for r in filas:
+        por[r['fichero']] = por.get(r['fichero'], 0) + 1
+    print(f'{len(filas)} contactos cifrados en contactos.csv.enc:', por)
+
+
+def orden_prueba(plantilla, destinos):
+    for d in destinos:
+        res, det = enviar_uno(d, plantilla)
+        print(f'destino {destinos.index(d) + 1}: {res} {det}')
+        time.sleep(3)
+
+
+def main(a):
+    if not a:
+        print(__doc__)
+        return
+    o = a[0]
+    if o == 'importar':
+        orden_importar(a[1])
+    elif o == 'prueba':
+        orden_prueba(a[1], a[2:])
+    elif o == 'dia':
+        orden_dia(maximo=int(a[a.index('--max') + 1]) if '--max' in a else None)
+    elif o == 'buzon':
+        orden_buzon()
+    elif o == 'estado':
+        orden_estado()
+    elif o == 'reanudar':
+        orden_reanudar()
+    else:
+        raise SystemExit(f'Orden desconocida: {o}')
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001
+        # En los logs nunca el mensaje de una excepción (puede llevar direcciones): solo el tipo.
+        print(f'ERROR {type(e).__name__}' + ('' if EN_ACTIONS else f': {e}'))
+        if EN_ACTIONS:
+            avisar('ERROR en la campaña', f'El proceso ha fallado con {type(e).__name__}. Mira el log de Actions.')
+        raise SystemExit(1)

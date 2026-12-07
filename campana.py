@@ -5,6 +5,7 @@ Ver README.md. Resumen de las órdenes:
 
   importar <carpeta_csv>   Crea contactos.csv.enc a partir de DIA1…DIA8 (solo en local).
   prueba <plantilla> <destino>...   Envía un correo de prueba a direcciones dadas (no toca el estado).
+  prueba-avisos            UN correo de prueba a CAMPANA_AVISOS_A y lectura del buzón (nunca a asociaciones).
   dia                      El envío del día: cupo según el calendario, pausas, buzón y paradas.
   buzon                    Solo lee el buzón y actualiza rebotes/bajas.
   estado                   Recuentos (nunca direcciones).
@@ -624,6 +625,24 @@ def orden_prueba(plantilla, destinos):
         time.sleep(3)
 
 
+def orden_prueba_avisos():
+    """UN correo de prueba (el general) a CAMPANA_AVISOS_A y lectura del buzón. Nunca a asociaciones."""
+    destino = os.environ.get('CAMPANA_AVISOS_A', '').strip()
+    if not destino:
+        raise SystemExit('Falta CAMPANA_AVISOS_A: no se envía nada.')
+    try:
+        res, det = enviar_uno(destino, 'general')
+    except Parada as p:
+        raise SystemExit(f'ENVÍO FALLIDO: {p}')
+    print(f'Correo de prueba a CAMPANA_AVISOS_A: {res} {det}'.strip())
+    if res != 'enviado':
+        raise SystemExit(1)
+    est = Estado()
+    c = leer_buzon(est)
+    est.guardar()
+    print('Buzón leído por IMAP:', json.dumps(c, ensure_ascii=False))
+
+
 def main(a):
     if not a:
         print(__doc__)
@@ -637,6 +656,8 @@ def main(a):
         orden_dia(maximo=int(a[a.index('--max') + 1]) if '--max' in a else None)
     elif o == 'buzon':
         orden_buzon()
+    elif o == 'prueba-avisos':
+        orden_prueba_avisos()
     elif o == 'estado':
         orden_estado()
     elif o == 'reanudar':

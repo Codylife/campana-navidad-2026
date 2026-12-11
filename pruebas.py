@@ -63,40 +63,68 @@ class Base(unittest.TestCase):
 
 class Calendario(Base):
     def test_sin_autorizacion_no_sale_nada(self):
-        self.dia('2026-12-09')                  # sin fichero «autorizado»
+        self.dia('2026-12-14')                  # sin fichero «autorizado»
         for valor in ('no', 'sí', 'SI', ''):    # solo «si» exacto autoriza
             self.autorizar(valor)
-            self.dia('2026-12-09')
+            self.dia('2026-12-14')
         self.assertEqual(self.enviados, [])
         self.autorizar('si')
-        self.dia('2026-12-09')
-        self.assertEqual(len(self.enviados), 20)
+        self.dia('2026-12-14')
+        self.assertEqual(len(self.enviados), 30)
 
-    def test_cupos_del_calendario(self):
+    def test_la_escala_sube_si_no_hay_incidencias(self):
         self.autorizar()
-        esperado = {'2026-12-09': 20, '2026-12-10': 50, '2026-12-11': 100, '2026-12-12': 0,
-                    '2026-12-13': 0, '2026-12-14': 150, '2026-12-15': 80}
-        total = 0
-        for fecha, n in esperado.items():
+        for fecha, n in {'2026-12-11': 0, '2026-12-12': 0, '2026-12-14': 30, '2026-12-15': 60,
+                         '2026-12-16': 100, '2026-12-17': 150}.items():
             antes = len(self.enviados)
             self.dia(fecha)
             self.assertEqual(len(self.enviados) - antes, n, fecha)
-            total += n
-        self.assertEqual(total, N_CONTACTOS)
+
+    def test_tras_un_rechazo_de_zoho_no_sube(self):
+        self.autorizar()
+        self.dia('2026-12-14')
+
+        def rechaza(d, p):
+            raise C.Parada('Zoho rechaza el envío (550)')
+        self.dia('2026-12-15', enviar=rechaza)
+        C.orden_reanudar(leer=lambda e: {})
+        antes = len(self.enviados)
+        self.dia('2026-12-16')
+        self.assertEqual(len(self.enviados) - antes, 60, 'se queda en la cifra del día anterior')
+
+    def test_aviso_de_zoho_de_la_noche_para_y_no_sube(self):
+        self.autorizar()
+        self.dia('2026-12-14')
+        self.enviados.clear()
+        self.dia('2026-12-15', leer=lambda e: {'zoho': 1})
+        self.assertEqual(self.enviados, [])
+        self.assertTrue(C.Estado().control['parado'])
+        C.orden_reanudar(leer=lambda e: {})
+        self.dia('2026-12-16')
+        self.assertEqual(len(self.enviados), 30)
+
+    def test_si_el_resumen_no_sale_se_para(self):
+        self.autorizar()
+        C.avisar = lambda a, c: False
+        self.dia('2026-12-14')
+        self.assertTrue(C.Estado().control['parado'])
+
+    def test_el_ritmo_no_pasa_de_15_por_hora(self):
+        self.assertGreaterEqual(C.PAUSA[0], 240)
 
     def test_repetir_el_dia_no_reenvia_y_completa_el_cupo(self):
         self.autorizar()
         os.environ['CAMPANA_DIA'] = '2026-12-14'
-        C.orden_dia(simular=True, maximo=60, enviar=self.enviar, dormir=lambda s: None, leer=lambda e: {})
+        C.orden_dia(simular=True, maximo=10, enviar=self.enviar, dormir=lambda s: None, leer=lambda e: {})
         self.dia('2026-12-14')          # segunda tanda del mismo día
         self.dia('2026-12-14')          # tercera: ya no queda cupo
-        self.assertEqual(len(self.enviados), 150)
-        self.assertEqual(len({d for d, _ in self.enviados}), 150)
+        self.assertEqual(len(self.enviados), 30)
+        self.assertEqual(len({d for d, _ in self.enviados}), 30)
 
     def test_orden_y_plantilla_y_un_solo_destinatario(self):
         self.autorizar()
-        self.dia('2026-12-09')
-        self.assertEqual([d for d, _ in self.enviados], [f'asoc{i}@example.org' for i in range(1, 21)])
+        self.dia('2026-12-14')
+        self.assertEqual([d for d, _ in self.enviados], [f'asoc{i}@example.org' for i in range(1, 31)])
         self.assertEqual(self.enviados[6][1], 'ninos')
         self.assertEqual(self.enviados[0][1], 'general')
 
@@ -106,17 +134,17 @@ class Calendario(Base):
         est.suprimir('asoc1@example.org', 'baja')
         est.suprimir('asoc2@example.org', 'rebote')
         est.guardar()
-        self.dia('2026-12-09')
+        self.dia('2026-12-14')
         destinos = [d for d, _ in self.enviados]
         self.assertNotIn('asoc1@example.org', destinos)
         self.assertNotIn('asoc2@example.org', destinos)
-        self.assertEqual(len(destinos), 20)
+        self.assertEqual(len(destinos), 30)
 
     def test_fuera_de_plazo_del_cupon_no_envia(self):
         self.autorizar()
         self.dia('2027-01-08')
         self.dia('2026-12-25')
-        self.dia('2026-12-08')
+        self.dia('2026-12-11')
         self.assertEqual(self.enviados, [])
 
 
@@ -129,7 +157,7 @@ class Paradas(Base):
                 est.suprimir(d, 'rebote')
             return {}
         self.dia('2026-12-14', leer=leer)
-        self.assertEqual(len(self.enviados), 10)
+        self.assertEqual(len(self.enviados), 5)
         self.assertTrue(C.Estado().control['parado'])
         self.assertTrue(any('PARADA' in a for a in self.avisos))
         self.enviados.clear()
@@ -143,21 +171,21 @@ class Paradas(Base):
             if self.enviados:
                 est.suprimir(self.enviados[0][0], 'rebote')
             return {}
-        self.dia('2026-12-09', leer=leer)          # 1 de 20 = 5 %, no pasa del 5 %
-        self.assertEqual(len(self.enviados), 20)
+        self.dia('2026-12-14', leer=leer)          # 1 de 30 = 3 %, no pasa del 5 %
+        self.assertEqual(len(self.enviados), 30)
         self.assertFalse(C.Estado().control['parado'])
 
     def test_rebotes_que_llegan_tarde_paran_al_dia_siguiente(self):
         self.autorizar()
-        self.dia('2026-12-10')                      # 50 enviados sin rebotes a la vista
+        self.dia('2026-12-14')                      # 30 enviados sin rebotes a la vista
         hechos = [d for d, _ in self.enviados]
         self.enviados.clear()
 
-        def leer(est):                              # por la noche rebotan 3 de 50 = 6 %
+        def leer(est):                              # por la noche rebotan 3 de 30 = 10 %
             for d in hechos[:3]:
                 est.suprimir(d, 'rebote')
             return {}
-        self.dia('2026-12-11', leer=leer)
+        self.dia('2026-12-15', leer=leer)
         self.assertEqual(self.enviados, [])
         self.assertTrue(C.Estado().control['parado'])
 
@@ -168,7 +196,7 @@ class Paradas(Base):
             if len(self.enviados) == 3:
                 raise C.Parada('Zoho rechaza el inicio de sesión (535)')
             return self.enviar(d, p)
-        self.dia('2026-12-09', enviar=enviar)
+        self.dia('2026-12-14', enviar=enviar)
         self.assertEqual(len(self.enviados), 3)
         est = C.Estado()
         self.assertTrue(est.control['parado'])
@@ -181,7 +209,7 @@ class Paradas(Base):
         def enviar(d, p):
             self.enviados.append((d, p))
             return ('rechazado', '550') if len(self.enviados) in (4, 5) else ('enviado', '')
-        self.dia('2026-12-09', enviar=enviar)
+        self.dia('2026-12-14', enviar=enviar)
         self.assertEqual(len(self.enviados), 5)
         self.assertTrue(C.Estado().control['parado'])
 
@@ -190,11 +218,11 @@ class Paradas(Base):
         est = C.Estado()
         est.control['parado'] = True
         est.guardar()
-        self.dia('2026-12-09')
+        self.dia('2026-12-14')
         self.assertEqual(self.enviados, [])
-        C.orden_reanudar()
-        self.dia('2026-12-09')
-        self.assertEqual(len(self.enviados), 20)
+        C.orden_reanudar(leer=lambda e: {})
+        self.dia('2026-12-14')
+        self.assertEqual(len(self.enviados), 30)
 
 
 CONOCIDOS = {'info@asocia.example.org', 'otra@example.org'}
@@ -266,6 +294,12 @@ Subject: Fuera de la oficina
 
 Vuelvo el lunes.''')
         self.assertEqual(C.clasificar(m, CONOCIDOS)[0], 'automatica')
+
+    def test_aviso_de_zoho(self):
+        for de, asunto in (('noreply@zohoaccounts.eu', 'Your account has been blocked'),
+                           ('mailer-daemon@mail.zoho.eu', 'Outgoing mail rate exceeded')):
+            m = msg(f'From: {de}\nSubject: {asunto}\n\ninfo@asocia.example.org')
+            self.assertEqual(C.clasificar(m, CONOCIDOS), ('zoho', []))
 
     def test_baja(self):
         m = msg('''From: Asociación <INFO@asocia.example.org>

@@ -49,18 +49,19 @@ SMTP_HOST, SMTP_PUERTO = 'smtppro.zoho.eu', 465
 IMAP_HOST, IMAP_PUERTO = 'imappro.zoho.eu', 993
 TZ = ZoneInfo('Europe/Madrid')
 
-# Calendario (decidido el 07/12/2026). Solo laborables, desde las 10:00 de España.
-CUPO_FIJO = {dt.date(2026, 12, 9): 20, dt.date(2026, 12, 10): 50, dt.date(2026, 12, 11): 100}
-CUPO_DESDE = dt.date(2026, 12, 14)
-CUPO_NORMAL = 150
+# Ritmo del 11/12/2026, tras el bloqueo de Zoho por velocidad (50 en menos de una hora).
+# Laborables de 9:00 a 20:00 de España y nunca más de 15 por hora (pausa mínima de 240 s).
+# El cupo sube un escalón por día SOLO si el anterior no tuvo rechazos ni avisos de Zoho.
+ESCALA = [30, 60, 100, 150]
+PRIMER_DIA = dt.date(2026, 12, 14)
 ULTIMO_DIA = dt.date(2027, 1, 7)       # el cupón NAVIDAD20 caduca el 8/01
-HORA_INICIO = dt.time(10, 0)
+HORA_INICIO = dt.time(9, 0)
 HORA_TOPE = dt.time(20, 0)             # no se empieza un correo después de esta hora
-PAUSA = (30, 90)                       # segundos, aleatoria entre correos
-LIMITE_TANDA_MIN = 330                 # 5 h 30 min: el trabajo de Actions muere a las 6 h
+PAUSA = (240, 255)                     # segundos, aleatoria entre correos: 14-15 por hora
+LIMITE_TANDA_MIN = 305                 # el trabajo de Actions muere a las 6 h
 UMBRAL_REBOTES = 0.05
 MINIMO_DENOMINADOR = 20                # con pocos envíos, 1 rebote no es un 50 %
-CADA_N_BUZON = 10                      # leer el buzón y guardar el estado cada N envíos
+CADA_N_BUZON = 5                       # leer el buzón cada N envíos (unos 20 minutos)
 FESTIVOS = {dt.date(2026, 12, 25), dt.date(2027, 1, 1), dt.date(2027, 1, 6)}
 
 EN_ACTIONS = os.environ.get('GITHUB_ACTIONS') == 'true'
@@ -239,16 +240,16 @@ def enviar_uno(destino, plantilla):
                 s.send_message(m, from_addr=REMITE, to_addrs=[destino])
             return 'enviado', ''
         except smtplib.SMTPRecipientsRefused as e:
-            codigo = next(iter(e.recipients.values()))[0] if e.recipients else 0
+            codigo, texto = next(iter(e.recipients.values())) if e.recipients else (0, b'')
+            if not re.search(rb'\b5\.1\.\d', texto or b''):     # límite o bloqueo: no es el destinatario
+                raise Parada(f'Zoho rechaza el envío ({codigo})')
             return 'rechazado', f'destinatario rechazado {codigo}'
         except smtplib.SMTPAuthenticationError as e:
             raise Parada(f'Zoho rechaza el inicio de sesión ({e.smtp_code})')
         except smtplib.SMTPSenderRefused as e:
             raise Parada(f'Zoho rechaza el remitente ({e.smtp_code})')
         except smtplib.SMTPResponseException as e:
-            ultimo = f'Zoho rechaza el envío ({e.smtp_code})'
-            if not (400 <= e.smtp_code < 500):
-                raise Parada(ultimo)
+            raise Parada(f'Zoho rechaza el envío ({e.smtp_code})')     # sin reintentos
         except (smtplib.SMTPException, OSError) as e:
             ultimo = f'fallo de conexión con Zoho ({type(e).__name__})'
         if intento == 1:
@@ -344,6 +345,10 @@ def texto_propio(msg):
     return '\n'.join(lineas)
 
 
+RE_DE_ZOHO = re.compile(r'@([a-z0-9\-]+\.)*(zoho|zohocorp|zohoaccounts|zohomail)\.(com|eu|in)$')
+RE_BLOQUEO = re.compile(r'5\.4\.6|rate (limit )?exceed|limit exceed|unblock|outgoing[^\n]{0,40}block', re.I)
+
+
 def clasificar(msg, conocidos):
     """('rebote'|'automatica'|'baja'|'respuesta'|'otro', [correos])
 
@@ -354,6 +359,12 @@ def clasificar(msg, conocidos):
     es_dsn = msg.get_content_type() == 'multipart/report' and \
         'delivery-status' in str(msg.get('Content-Type', '')).lower()
     de_sistema = re.match(r'(mailer-daemon|postmaster|mail-daemon|mailerdaemon)@', de) is not None
+
+    de_zoho = RE_DE_ZOHO.search(de) is not None and de not in conocidos
+    if de_zoho and RE_BLOQUEO.search(asunto + '\n' + texto_de(msg)):
+        return 'zoho', []
+    if de_zoho and not (es_dsn or de_sistema):
+        return 'zoho', []
 
     if es_dsn or de_sistema or RE_REBOTE_ASUNTO.search(asunto):
         fallidos, retrasados = set(), False
@@ -401,7 +412,7 @@ def clasificar(msg, conocidos):
 def leer_buzon(est):
     """Procesa los correos nuevos (en solo lectura: no los marca como leídos). Devuelve recuentos."""
     conocidos = set(est.enviados())
-    cuenta = {'rebote': 0, 'baja': 0, 'respuesta': 0, 'automatica': 0, 'otro': 0, 'nuevos_suprimidos': 0}
+    cuenta = {'zoho': 0, 'rebote': 0, 'baja': 0, 'respuesta': 0, 'automatica': 0, 'otro': 0, 'nuevos_suprimidos': 0}
     im = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PUERTO, ssl_context=ssl.create_default_context())
     try:
         im.login(REMITE, contrasena_zoho())
@@ -435,12 +446,20 @@ def leer_buzon(est):
 
 # ─── Calendario ────────────────────────────────────────────────────────────────────────────
 
-def cupo(dia):
-    if dia.weekday() >= 5 or dia in FESTIVOS or dia > ULTIMO_DIA:
+def cupo(dia, control):
+    """Cupo del día según la escala y lo que pasó el último día de envío."""
+    if dia.weekday() >= 5 or dia in FESTIVOS or not PRIMER_DIA <= dia <= ULTIMO_DIA:
         return 0
-    if dia in CUPO_FIJO:
-        return CUPO_FIJO[dia]
-    return CUPO_NORMAL if dia >= CUPO_DESDE else 0
+    cupos = control.get('cupos', {})
+    if dia.isoformat() in cupos:
+        return cupos[dia.isoformat()]
+    previos = sorted(d for d in cupos if d < dia.isoformat())
+    if not previos:
+        return ESCALA[0]
+    nivel = ESCALA.index(cupos[previos[-1]])
+    if previos[-1] not in control.get('incidencias', []):
+        nivel = min(nivel + 1, len(ESCALA) - 1)
+    return ESCALA[nivel]
 
 
 def ultimo_dia_con_envios(est, antes_de):
@@ -455,16 +474,20 @@ def supera_umbral(reb, total):
 
 # ─── Órdenes ───────────────────────────────────────────────────────────────────────────────
 
-def parar(est, motivo, resumen=''):
+def parar(est, motivo, resumen='', zoho=False, avisar_correo=True):
     est.control['parado'] = True
     est.control['motivo'] = motivo
     est.control['parado_el'] = ahora().isoformat(timespec='seconds')
+    if zoho and est.control.get('cupos'):      # ese día de envío no cuenta para subir de escalón
+        est.control.setdefault('incidencias', []).append(max(est.control['cupos']))
     est.guardar()
-    ok = avisar('PARADA: ' + motivo,
-                f'La campaña se ha parado sola.\n\nMotivo: {motivo}\n\n{resumen}\n\n'
-                'No se enviará nada más hasta que se reanude a mano (orden «reanudar»).\n'
-                'Revisa el buzón de asociaciones@codylife.net.')
+    ok = avisar_correo and avisar(
+        'PARADA: ' + motivo,
+        f'La campaña se ha parado sola.\n\nMotivo: {motivo}\n\n{resumen}\n\n'
+        'No se enviará nada más hasta que se reanude a mano (orden «reanudar»).\n'
+        'Revisa el buzón de asociaciones@codylife.net.')
     print(f'PARADA: {motivo}')
+    # Sin correo posible, el proceso acaba en error y es GitHub quien avisa.
     raise SystemExit(0 if ok else 2)
 
 
@@ -485,14 +508,19 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
     if est.control.get('parado'):
         print(f'Campaña parada desde {est.control.get("parado_el")}: {est.control.get("motivo")}. No se envía nada.')
         return
-    objetivo = cupo(hoy)
+    def revisar_buzon():
+        c = leer(est)
+        est.guardar()
+        if c.get('zoho'):
+            parar(est, 'ha llegado un aviso de Zoho al buzón', resumen_texto(est), zoho=True)
+        return c
+
+    print('Buzón:', json.dumps(revisar_buzon(), ensure_ascii=False))
+    objetivo = cupo(hoy, est.control)
     falta = max(0, objetivo - est.hechos_hoy(hoy))
     if maximo is not None:
         falta = min(falta, maximo)
     print(f'Día {hoy}: cupo {objetivo}, ya hechos {est.hechos_hoy(hoy)}, a enviar ahora {falta}.')
-
-    print('Buzón:', json.dumps(leer(est), ensure_ascii=False))
-    est.guardar()
     previo = ultimo_dia_con_envios(est, hoy)
     if previo:
         reb, tot = est.rebotes_de(previo)
@@ -510,7 +538,8 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
             avisar('Campaña terminada', resumen_texto(est))
         return
 
-    if not simular and ahora().time() < HORA_INICIO:      # el cron va en UTC: nunca antes de las 10:00
+    est.control.setdefault('cupos', {})[hoy.isoformat()] = objetivo
+    if not simular and ahora().time() < HORA_INICIO:      # el cron va en UTC: nunca antes de las 9:00
         espera = (dt.datetime.combine(hoy, HORA_INICIO, TZ) - ahora()).total_seconds()
         if espera > 3600:
             print('Demasiado pronto: no se envía.')
@@ -524,10 +553,13 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
         if not simular and (ahora().time() >= HORA_TOPE or (time.monotonic() - inicio) / 60 > LIMITE_TANDA_MIN):
             print('Fin de tanda por hora o duración: lo sigue la tanda siguiente.')
             break
+        if not simular and est.registro:       # entre tandas también se respeta la pausa mínima
+            hace = (ahora() - dt.datetime.fromisoformat(est.registro[-1]['fecha_hora'])).total_seconds()
+            dormir(max(0, PAUSA[0] - hace))
         try:
             res, det = enviar(c['email'], c['plantilla'])
         except Parada as p:
-            parar(est, str(p), resumen_texto(est, hoy))
+            parar(est, str(p), resumen_texto(est, hoy), zoho=True)
         est.registro.append({'fecha_hora': ahora().isoformat(timespec='seconds'), 'dia': hoy.isoformat(),
                              'email': c['email'], 'plantilla': c['plantilla'], 'resultado': res, 'detalle': det})
         if res == 'rechazado':
@@ -538,9 +570,9 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
         else:
             rechazos_seguidos = 0
             enviados_ahora += 1
+        est.guardar()                          # tras CADA envío: un corte no puede provocar repetidos
         if i % CADA_N_BUZON == 0 or i == len(lote):
-            leer(est)
-            est.guardar()
+            revisar_buzon()
             reb, tot = est.rebotes_de(hoy)
             print(f'  {tot} intentados hoy, {reb} rebotes')
             if supera_umbral(reb, tot):
@@ -550,7 +582,10 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
     est.guardar()
     print(f'Tanda terminada: {enviados_ahora} enviados ahora.')
     if est.hechos_hoy(hoy) >= objetivo or not est.pendientes():
-        avisar(f'Resumen del {hoy:%d/%m}', resumen_texto(est, hoy))
+        if not simular:
+            dormir(PAUSA[0])                   # el resumen también cuenta para el ritmo
+        if not avisar(f'Resumen del {hoy:%d/%m}', resumen_texto(est, hoy)):
+            parar(est, 'no se pudo enviar el resumen por Zoho', zoho=True, avisar_correo=False)
 
 
 def resumen_texto(est, dia=None):
@@ -589,8 +624,9 @@ def orden_estado():
         print(' ', d, dias[d])
 
 
-def orden_reanudar():
+def orden_reanudar(leer=None):
     est = Estado()
+    (leer or leer_buzon)(est)          # lo que ya está en el buzón se da por visto
     est.control.update(parado=False, motivo='', reanudado_el=ahora().isoformat(timespec='seconds'))
     est.guardar()
     print('Campaña reanudada.')

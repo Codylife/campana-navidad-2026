@@ -7,14 +7,15 @@
 #   no recibe los secretos).
 # · Para pararla: Actions → este workflow → «…» → Disable workflow.
 #
-# GitHub programa en UTC. En diciembre España es UTC+1: 09:00 UTC = 10:00. El script nunca empieza
-# antes de las 10:00 de España ni empieza un correo después de las 20:00.
+# GitHub programa en UTC. En diciembre España es UTC+1. El script nunca empieza antes de las 9:00
+# de España ni empieza un correo después de las 20:00.
 name: Campaña Navidad 2026
 
 on:
   schedule:
-    - cron: '0 9 * * 1-5'     # 10:00 en España: la tanda del día
-    - cron: '30 15 * * 1-5'   # 16:30: sigue solo si la primera no llegó al cupo
+    - cron: '30 7 * * 1-5'    # 8:30 en España: espera a las 9:00 y envía unas 5 h
+    - cron: '0 12 * * 1-5'    # sigue donde se quedó la primera (hace cola si aún corre)
+    - cron: '0 17 * * 1-5'    # remate hasta las 20:00
   workflow_dispatch:
     inputs:
       orden:
@@ -33,9 +34,13 @@ concurrency:
 jobs:
   campana:
     runs-on: ubuntu-latest
-    timeout-minutes: 345
+    timeout-minutes: 355
     steps:
+      # La punta de la rama AL EMPEZAR: una tanda que hace cola no puede leer el estado de cuando
+      # se lanzó (volvería a escribir a quien la anterior ya escribió).
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - name: Ejecutar
         env:

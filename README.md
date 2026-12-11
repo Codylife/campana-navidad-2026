@@ -21,15 +21,15 @@ logs de Actions solo salen recuentos.
 
 ## Calendario
 
-Días laborables, desde las 10:00 de España, con una pausa aleatoria de 30 a 90 segundos entre
-correos: 20 el miércoles 9/12, 50 el jueves 10, 100 el viernes 11 y hasta 150 al día desde el
-lunes 14. No envía nada si el fichero `estado/autorizado` no dice `si`.
+Laborables, de 9:00 a 20:00 de España, nunca más de 15 correos por hora. 30 el lunes 14/12, 60 el
+martes 15, 100 el miércoles 16 y 150 al día desde el jueves 17. Se sube de escalón solo si el día
+de envío anterior no tuvo rechazos ni avisos de Zoho. No envía nada si `estado/autorizado` no dice `si`.
 
 ## Paradas automáticas
 
-Se para sola, y avisa por correo, si los rebotes de un día pasan del 5 % o si Zoho rechaza envíos.
-No vuelve a enviar hasta que se reanude a mano (Actions → Run workflow → `reanudar`). Rebotes y bajas no reciben nada más. Las
-respuestas automáticas («fuera de la oficina») no cuentan como baja.
+Se para sola y avisa si Zoho rechaza un envío (sin reintentar), si llega al buzón un aviso de Zoho
+o si los rebotes de un día pasan del 5 %. Si el aviso no se puede mandar por Zoho, la ejecución
+acaba en error y avisa GitHub. No vuelve a enviar hasta `reanudar` (Actions → Run workflow).
 
 ## Secretos que necesita (Settings → Secrets and variables → Actions)
 

@@ -63,6 +63,9 @@ UMBRAL_REBOTES = 0.05
 MINIMO_DENOMINADOR = 20                # con pocos envíos, 1 rebote no es un 50 %
 CADA_N_BUZON = 5                       # leer el buzón cada N envíos (unos 20 minutos)
 FESTIVOS = {dt.date(2026, 12, 25), dt.date(2027, 1, 1), dt.date(2027, 1, 6)}
+# Decisión de Juan (13/12/2026): pausa del 15 al 18/12 mientras sale la campaña de clubes desde
+# el mismo dominio. No cuentan como días de envío: la escalera sigue donde se quedó el 14.
+DIAS_SIN_ENVIO = {dt.date(2026, 12, d) for d in (15, 16, 17, 18)}
 
 EN_ACTIONS = os.environ.get('GITHUB_ACTIONS') == 'true'
 
@@ -448,7 +451,7 @@ def leer_buzon(est):
 
 def cupo(dia, control):
     """Cupo del día según la escala y lo que pasó el último día de envío."""
-    if dia.weekday() >= 5 or dia in FESTIVOS or not PRIMER_DIA <= dia <= ULTIMO_DIA:
+    if dia.weekday() >= 5 or dia in FESTIVOS or dia in DIAS_SIN_ENVIO or not PRIMER_DIA <= dia <= ULTIMO_DIA:
         return 0
     cupos = control.get('cupos', {})
     if dia.isoformat() in cupos:

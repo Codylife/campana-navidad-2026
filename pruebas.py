@@ -74,8 +74,10 @@ class Calendario(Base):
 
     def test_la_escala_sube_si_no_hay_incidencias(self):
         self.autorizar()
-        for fecha, n in {'2026-12-11': 0, '2026-12-12': 0, '2026-12-14': 30, '2026-12-15': 60,
-                         '2026-12-16': 100, '2026-12-17': 150}.items():
+        for fecha, n in {'2026-12-11': 0, '2026-12-12': 0, '2026-12-14': 30,
+                         '2026-12-15': 0, '2026-12-16': 0, '2026-12-17': 0, '2026-12-18': 0,
+                         '2026-12-19': 0, '2026-12-21': 60, '2026-12-22': 100,
+                         '2026-12-23': 150}.items():
             antes = len(self.enviados)
             self.dia(fecha)
             self.assertEqual(len(self.enviados) - antes, n, fecha)
@@ -86,21 +88,21 @@ class Calendario(Base):
 
         def rechaza(d, p):
             raise C.Parada('Zoho rechaza el envío (550)')
-        self.dia('2026-12-15', enviar=rechaza)
+        self.dia('2026-12-21', enviar=rechaza)
         C.orden_reanudar(leer=lambda e: {})
         antes = len(self.enviados)
-        self.dia('2026-12-16')
+        self.dia('2026-12-22')
         self.assertEqual(len(self.enviados) - antes, 60, 'se queda en la cifra del día anterior')
 
     def test_aviso_de_zoho_de_la_noche_para_y_no_sube(self):
         self.autorizar()
         self.dia('2026-12-14')
         self.enviados.clear()
-        self.dia('2026-12-15', leer=lambda e: {'zoho': 1})
+        self.dia('2026-12-21', leer=lambda e: {'zoho': 1})
         self.assertEqual(self.enviados, [])
         self.assertTrue(C.Estado().control['parado'])
         C.orden_reanudar(leer=lambda e: {})
-        self.dia('2026-12-16')
+        self.dia('2026-12-22')
         self.assertEqual(len(self.enviados), 30)
 
     def test_si_el_resumen_no_sale_se_para(self):
@@ -161,7 +163,7 @@ class Paradas(Base):
         self.assertTrue(C.Estado().control['parado'])
         self.assertTrue(any('PARADA' in a for a in self.avisos))
         self.enviados.clear()
-        self.dia('2026-12-15')
+        self.dia('2026-12-21')
         self.assertEqual(self.enviados, [], 'parada = no se envía nada al día siguiente')
 
     def test_un_rebote_con_pocos_envios_no_para(self):
@@ -185,7 +187,7 @@ class Paradas(Base):
             for d in hechos[:3]:
                 est.suprimir(d, 'rebote')
             return {}
-        self.dia('2026-12-15', leer=leer)
+        self.dia('2026-12-21', leer=leer)
         self.assertEqual(self.enviados, [])
         self.assertTrue(C.Estado().control['parado'])
 

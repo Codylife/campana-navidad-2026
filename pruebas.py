@@ -82,6 +82,10 @@ class Calendario(Base):
             self.dia(fecha)
             self.assertEqual(len(self.enviados) - antes, n, fecha)
 
+    def test_el_lunes_21_no_empieza_hasta_las_11(self):
+        self.assertEqual(C.hora_inicio(dt.date(2026, 12, 21)), dt.time(11, 0))
+        self.assertEqual(C.hora_inicio(dt.date(2026, 12, 22)), dt.time(9, 0))
+
     def test_tras_un_rechazo_de_zoho_no_sube(self):
         self.autorizar()
         self.dia('2026-12-14')

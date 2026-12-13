@@ -66,6 +66,14 @@ FESTIVOS = {dt.date(2026, 12, 25), dt.date(2027, 1, 1), dt.date(2027, 1, 6)}
 # Decisión de Juan (13/12/2026): pausa del 15 al 18/12 mientras sale la campaña de clubes desde
 # el mismo dominio. No cuentan como días de envío: la escalera sigue donde se quedó el 14.
 DIAS_SIN_ENVIO = {dt.date(2026, 12, d) for d in (15, 16, 17, 18)}
+# Lunes 21: clubes envía de 9:00 a 11:00 desde la misma cuenta de Zoho; asociaciones empieza a las
+# 11:00 para que nunca haya dos motores a la vez. (En la práctica arranca con la tanda de las 13:00:
+# la de las 8:30 no espera más de una hora.)
+INICIO_DEL_DIA = {dt.date(2026, 12, 21): dt.time(11, 0)}
+
+
+def hora_inicio(dia):
+    return INICIO_DEL_DIA.get(dia, HORA_INICIO)
 
 EN_ACTIONS = os.environ.get('GITHUB_ACTIONS') == 'true'
 
@@ -542,8 +550,8 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
         return
 
     est.control.setdefault('cupos', {})[hoy.isoformat()] = objetivo
-    if not simular and ahora().time() < HORA_INICIO:      # el cron va en UTC: nunca antes de las 9:00
-        espera = (dt.datetime.combine(hoy, HORA_INICIO, TZ) - ahora()).total_seconds()
+    if not simular and ahora().time() < hora_inicio(hoy):  # el cron va en UTC: nunca antes de las 9:00
+        espera = (dt.datetime.combine(hoy, hora_inicio(hoy), TZ) - ahora()).total_seconds()
         if espera > 3600:
             print('Demasiado pronto: no se envía.')
             return

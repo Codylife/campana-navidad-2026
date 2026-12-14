@@ -307,6 +307,31 @@ Vuelvo el lunes.''')
             m = msg(f'From: {de}\nSubject: {asunto}\n\ninfo@asocia.example.org')
             self.assertEqual(C.clasificar(m, CONOCIDOS), ('zoho', []))
 
+    def test_avisos_de_seguridad_de_la_cuenta_no_paran(self):
+        for asunto in ('Se ha agregado una nueva dirección de correo electrónico a su cuenta',
+                       'Se ha generado una contraseña de aplicación', 'New app-specific password generated',
+                       'MFA activada en su cuenta', 'Autenticación de dos factores activada',
+                       'Nuevo inicio de sesión en su cuenta', 'New sign-in to your Zoho account'):
+            m = msg(f'From: Zoho <noreply@zohoaccounts.eu>\nSubject: {asunto}\n\n'
+                    'Si no ha sido usted, cambie la contraseña de su cuenta.')
+            self.assertEqual(C.clasificar(m, CONOCIDOS), ('otro', []), asunto)
+
+    def test_lo_que_no_es_seguridad_clara_sigue_parando(self):
+        alias = 'Se ha agregado una nueva dirección de correo electrónico a su cuenta'
+        for de, asunto, cuerpo in (
+                ('noreply@zoho.eu', 'Su correo saliente está bloqueado', 'x'),
+                ('noreply@zohoaccounts.eu', 'Su correo saliente está bloqueado', 'x'),
+                ('noreply@zohoaccounts.eu', 'Su cuenta ha sido suspendida', 'x'),
+                ('noreply@zohoaccounts.eu', 'Inicio de sesión bloqueado', 'x'),
+                ('noreply@zohoaccounts.eu', 'Intento de inicio de sesión sospechoso', 'x'),
+                ('noreply@zohoaccounts.eu', 'Ha alcanzado el límite de envío', 'x'),
+                ('noreply@zohoaccounts.eu', 'Un asunto que nadie ha visto', 'x'),
+                ('noreply@zohoaccounts.eu', alias, 'Su correo saliente está bloqueado.'),
+                ('noreply@zohoaccounts.eu', alias, 'Su cuenta ha sido bloqueada.'),
+                ('noreply@zoho.eu', alias, 'x')):
+            m = msg(f'From: {de}\nSubject: {asunto}\n\n{cuerpo}')
+            self.assertEqual(C.clasificar(m, CONOCIDOS), ('zoho', []), (de, asunto, cuerpo))
+
     def test_baja(self):
         m = msg('''From: Asociación <INFO@asocia.example.org>
 Subject: RE: ¿Llevan vuestros socios identificación de emergencia?

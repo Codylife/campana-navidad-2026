@@ -359,6 +359,29 @@ def texto_propio(msg):
 RE_DE_ZOHO = re.compile(r'@([a-z0-9\-]+\.)*(zoho|zohocorp|zohoaccounts|zohomail)\.(com|eu|in)$')
 RE_BLOQUEO = re.compile(r'5\.4\.6|rate (limit )?exceed|limit exceed|unblock|outgoing[^\n]{0,40}block', re.I)
 
+# Avisos de seguridad de la cuenta que NO paran (decisión de Juan, 14/12/2026: el alta del alias
+# clubes@ paró la campaña). Lista cerrada: solo este remitente y solo estos asuntos. Cualquier otro
+# aviso de Zoho, o uno de estos que hable de bloqueo, límite o algo sospechoso, sigue parando.
+SEGURIDAD_DE = 'noreply@zohoaccounts.eu'
+RE_SEGURIDAD = re.compile(
+    r'(agregado|añadido|added)\b.{0,40}(direcci[oó]n de correo|email address|alias)'
+    r'|contraseñas? (espec[ií]ficas? )?de (la )?aplicaci[oó]n|app(lication)?[- ](specific )?password'
+    r'|\bMFA\b|multi-?factor|dos factores|dos pasos|two-?(factor|step)'
+    r'|inicio de sesi[oó]n|\bsign(ed)?[- ]?in\b|\blog(ged)?[- ]?in\b', re.I)
+RE_SEGURIDAD_NO = re.compile(
+    r'bloque|block|suspen|restring|restric|l[ií]mit|sospech|suspicious|unusual|inusual|inhabitual'
+    r'|desactiv|deshabilit|inhabilit|disabl|deactiv|saliente|outgoing|rechaz|reject|fallid|fail'
+    r'|intento|attempt|spam|elimin|delet|cerrad|closed', re.I)
+RE_CUERPO_NO = re.compile(
+    r'saliente[^\n]{0,40}bloque'
+    r'|(cuenta|correo|env[ií]o)s?[^\n.]{0,40}(est[aá]n?|sido|queda(do)?) (temporalmente )?(bloquead|suspendid|restringid)'
+    r'|(account|mail|sending)[^\n.]{0,40}(is|are|been|was) (temporarily )?(block|suspend|restrict)', re.I)
+
+
+def es_aviso_de_seguridad(de, asunto, texto):
+    return (de == SEGURIDAD_DE and RE_SEGURIDAD.search(asunto) is not None
+            and not RE_SEGURIDAD_NO.search(asunto) and not RE_CUERPO_NO.search(texto))
+
 
 def clasificar(msg, conocidos):
     """('rebote'|'automatica'|'baja'|'respuesta'|'otro', [correos])
@@ -374,6 +397,8 @@ def clasificar(msg, conocidos):
     de_zoho = RE_DE_ZOHO.search(de) is not None and de not in conocidos
     if de_zoho and RE_BLOQUEO.search(asunto + '\n' + texto_de(msg)):
         return 'zoho', []
+    if de_zoho and es_aviso_de_seguridad(de, asunto, texto_de(msg)):
+        return 'otro', []
     if de_zoho and not (es_dsn or de_sistema):
         return 'zoho', []
 

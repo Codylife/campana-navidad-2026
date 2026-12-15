@@ -310,11 +310,40 @@ Vuelvo el lunes.''')
     def test_avisos_de_seguridad_de_la_cuenta_no_paran(self):
         for asunto in ('Se ha agregado una nueva dirección de correo electrónico a su cuenta',
                        'Se ha generado una contraseña de aplicación', 'New app-specific password generated',
-                       'MFA activada en su cuenta', 'Autenticación de dos factores activada',
-                       'Nuevo inicio de sesión en su cuenta', 'New sign-in to your Zoho account'):
+                       'MFA activada en su cuenta', 'Autenticación de dos factores activada'):
             m = msg(f'From: Zoho <noreply@zohoaccounts.eu>\nSubject: {asunto}\n\n'
                     'Si no ha sido usted, cambie la contraseña de su cuenta.')
             self.assertEqual(C.clasificar(m, CONOCIDOS), ('otro', []), asunto)
+
+    def test_accesos_solo_se_ignoran_desde_github(self):
+        asunto = 'Your account asociaciones@codylife.net was recently accessed via IMAP'
+        gh, fuera = '172.202.76.65', '88.0.0.1'
+        vivo = C.redes_github_en_vivo
+        C.redes_github_en_vivo = lambda: []
+        try:
+            for a, cuerpo, espera in (
+                    (asunto, f'IP address: {gh}\nLocation: Iowa, US\nTime: 15 Dec 2026 18:01:05', 'otro'),
+                    (asunto, f'<b>IP</b>({gh}).', 'otro'),
+                    (asunto, f'IP address: {fuera}', 'zoho'),
+                    (asunto, f'{gh} y {fuera}', 'zoho'),
+                    (asunto, f'{gh} y 2a0c:5a80:1:2::9', 'zoho'),
+                    (asunto, 'Sin ninguna IP', 'zoho'),
+                    (asunto, f'{gh}. Your account has been blocked.', 'zoho'),
+                    ('Suspicious: account accessed via IMAP', gh, 'zoho'),
+                    ('New sign-in to your Zoho account', gh, 'otro'),
+                    ('Nuevo inicio de sesión en su cuenta', gh, 'otro'),
+                    ('New sign-in to your Zoho account', fuera, 'zoho'),
+                    ('Nuevo inicio de sesión en su cuenta', fuera, 'zoho'),
+                    ('Nuevo inicio de sesión en su cuenta', 'sin IP', 'zoho'),
+                    ('Intento de inicio de sesión sospechoso', gh, 'zoho')):
+                m = msg(f'From: Zoho <noreply@zohoaccounts.eu>\nSubject: {a}\n\n{cuerpo}')
+                self.assertEqual(C.clasificar(m, CONOCIDOS), (espera, []), (a, cuerpo))
+            # Una red nueva de GitHub que aún no está en la lista guardada.
+            C.redes_github_en_vivo = lambda: ['88.0.0.0/24']
+            m = msg(f'From: noreply@zohoaccounts.eu\nSubject: {asunto}\n\n{fuera}')
+            self.assertEqual(C.clasificar(m, CONOCIDOS), ('otro', []))
+        finally:
+            C.redes_github_en_vivo = vivo
 
     def test_lo_que_no_es_seguridad_clara_sigue_parando(self):
         alias = 'Se ha agregado una nueva dirección de correo electrónico a su cuenta'

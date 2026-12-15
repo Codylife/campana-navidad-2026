@@ -28,6 +28,7 @@ import email
 import email.policy
 import imaplib
 import io
+import ipaddress
 import json
 import os
 import random
@@ -37,6 +38,7 @@ import ssl
 import subprocess
 import sys
 import time
+import urllib.request
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid, parseaddr
 from zoneinfo import ZoneInfo
@@ -366,8 +368,7 @@ SEGURIDAD_DE = 'noreply@zohoaccounts.eu'
 RE_SEGURIDAD = re.compile(
     r'(agregado|añadido|added)\b.{0,40}(direcci[oó]n de correo|email address|alias)'
     r'|contraseñas? (espec[ií]ficas? )?de (la )?aplicaci[oó]n|app(lication)?[- ](specific )?password'
-    r'|\bMFA\b|multi-?factor|dos factores|dos pasos|two-?(factor|step)'
-    r'|inicio de sesi[oó]n|\bsign(ed)?[- ]?in\b|\blog(ged)?[- ]?in\b', re.I)
+    r'|\bMFA\b|multi-?factor|dos factores|dos pasos|two-?(factor|step)', re.I)
 RE_SEGURIDAD_NO = re.compile(
     r'bloque|block|suspen|restring|restric|l[ií]mit|sospech|suspicious|unusual|inusual|inhabitual'
     r'|desactiv|deshabilit|inhabilit|disabl|deactiv|saliente|outgoing|rechaz|reject|fallid|fail'
@@ -381,6 +382,58 @@ RE_CUERPO_NO = re.compile(
 def es_aviso_de_seguridad(de, asunto, texto):
     return (de == SEGURIDAD_DE and RE_SEGURIDAD.search(asunto) is not None
             and not RE_SEGURIDAD_NO.search(asunto) and not RE_CUERPO_NO.search(texto))
+
+
+# Accesos a la cuenta: «… was recently accessed via IMAP» e inicios de sesión (decisión de Juan,
+# 15/12/2026). Suele ser este motor leyendo el buzón desde GitHub Actions. Solo se ignoran si TODAS
+# las IP del aviso son de GitHub Actions (que vive en Azure); con una IP de fuera, sin IP o si no se
+# puede comprobar, paran como cualquier otro aviso de Zoho.
+RE_ACCESO = re.compile(r'\baccess(ed)?\b.{0,40}\bIMAP\b|\bIMAP\b.{0,40}\baccess'
+                       r'|\bacce(so|dido|di[oó])\b.{0,60}\bIMAP\b'
+                       r'|inici(o|ado|ó) (de )?sesi[oó]n|\bsign(ed)?[- ]?in\b|\blog(ged)?[- ]?in\b', re.I)
+
+
+def ips_de(texto):
+    ips = set()
+    for t in re.findall(r'[0-9a-fA-F:.]+', texto):
+        t = t.strip('.') if t.count(':') >= 3 else t.strip('.:')
+        if t.count('.') == 3 or t.count(':') >= 3:
+            try:
+                ips.add(ipaddress.ip_address(t))
+            except ValueError:
+                pass
+    return ips
+
+
+def _en_redes(ip, redes):
+    return any(ip in ipaddress.ip_network(r) for r in redes)
+
+
+def redes_github_guardadas():
+    try:
+        with open(os.path.join(AQUI, 'ips-github-actions.txt'), encoding='utf-8') as f:
+            return f.read().split()
+    except OSError:
+        return []
+
+
+def redes_github_en_vivo():
+    try:
+        with urllib.request.urlopen('https://api.github.com/meta', timeout=15) as r:
+            return json.load(r)['actions']
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def son_de_github(ips):
+    """Primero la lista guardada (la API limita por IP y los runners la comparten); si no, la de hoy."""
+    if not ips:
+        return False
+    fuera = [ip for ip in ips if not _en_redes(ip, redes_github_guardadas())]
+    if not fuera:
+        return True
+    vivas = redes_github_en_vivo()
+    return all(_en_redes(ip, vivas) for ip in fuera)
 
 
 def clasificar(msg, conocidos):
@@ -397,6 +450,11 @@ def clasificar(msg, conocidos):
     de_zoho = RE_DE_ZOHO.search(de) is not None and de not in conocidos
     if de_zoho and RE_BLOQUEO.search(asunto + '\n' + texto_de(msg)):
         return 'zoho', []
+    if de_zoho and RE_ACCESO.search(asunto):
+        texto = texto_de(msg)
+        propio_motor = (not RE_SEGURIDAD_NO.search(asunto) and not RE_CUERPO_NO.search(texto)
+                        and son_de_github(ips_de(texto)))
+        return ('otro' if propio_motor else 'zoho'), []
     if de_zoho and es_aviso_de_seguridad(de, asunto, texto_de(msg)):
         return 'otro', []
     if de_zoho and not (es_dsn or de_sistema):

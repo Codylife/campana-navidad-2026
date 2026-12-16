@@ -74,29 +74,26 @@ class Calendario(Base):
 
     def test_la_escala_sube_si_no_hay_incidencias(self):
         self.autorizar()
-        for fecha, n in {'2026-12-11': 0, '2026-12-12': 0, '2026-12-14': 30,
-                         '2026-12-15': 0, '2026-12-16': 0, '2026-12-17': 0, '2026-12-18': 0,
-                         '2026-12-19': 0, '2026-12-21': 60, '2026-12-22': 100,
-                         '2026-12-23': 150}.items():
+        for fecha, n in {'2026-12-11': 0, '2026-12-12': 0, '2026-12-14': 30, '2026-12-15': 0, '2026-12-16': 0,
+                         '2026-12-17': 60, '2026-12-18': 60, '2026-12-19': 0, '2026-12-20': 0, '2026-12-21': 60,
+                         '2026-12-24': 0, '2026-12-25': 0, '2026-12-28': 60, '2026-12-31': 0, '2027-01-01': 0,
+                         '2027-01-04': 60, '2027-01-06': 0, '2027-01-08': 0}.items():
             antes = len(self.enviados)
             self.dia(fecha)
             self.assertEqual(len(self.enviados) - antes, n, fecha)
 
-    def test_el_lunes_21_no_empieza_hasta_las_11(self):
-        self.assertEqual(C.hora_inicio(dt.date(2026, 12, 21)), dt.time(11, 0))
-        self.assertEqual(C.hora_inicio(dt.date(2026, 12, 22)), dt.time(9, 0))
+    def test_todos_los_dias_desde_las_9(self):
+        self.assertEqual(C.HORA_INICIO, dt.time(9, 0))
 
     def test_tras_un_rechazo_de_zoho_no_sube(self):
         self.autorizar()
-        self.dia('2026-12-14')
-
         def rechaza(d, p):
             raise C.Parada('Zoho rechaza el envío (550)')
-        self.dia('2026-12-21', enviar=rechaza)
+        self.dia('2026-12-14', enviar=rechaza)
         C.orden_reanudar(leer=lambda e: {})
         antes = len(self.enviados)
-        self.dia('2026-12-22')
-        self.assertEqual(len(self.enviados) - antes, 60, 'se queda en la cifra del día anterior')
+        self.dia('2026-12-17')
+        self.assertEqual(len(self.enviados) - antes, 30, 'se queda en la cifra del día anterior')
 
     def test_aviso_de_zoho_de_la_noche_para_y_no_sube(self):
         self.autorizar()

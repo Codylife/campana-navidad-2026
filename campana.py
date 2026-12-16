@@ -55,7 +55,7 @@ TZ = ZoneInfo('Europe/Madrid')
 # Ritmo del 11/12/2026, tras el bloqueo de Zoho por velocidad (50 en menos de una hora).
 # Laborables de 9:00 a 20:00 de España y nunca más de 15 por hora (pausa mínima de 240 s).
 # El cupo sube un escalón por día SOLO si el anterior no tuvo rechazos ni avisos de Zoho.
-ESCALA = [30, 60, 100, 150]
+ESCALA = [30, 60]                      # 60 al día como máximo (decisión de Juan, 16/12/2026)
 PRIMER_DIA = dt.date(2026, 12, 14)
 ULTIMO_DIA = dt.date(2027, 1, 7)       # el cupón NAVIDAD20 caduca el 8/01
 HORA_INICIO = dt.time(9, 0)
@@ -71,17 +71,9 @@ UMBRAL_DUDOSOS = 0.05
 MINIMO_DENOMINADOR = 20                # con pocos envíos, 1 dudoso no es un 50 %
 CADA_N_BUZON = 5                       # leer el buzón cada N envíos (unos 20 minutos)
 FESTIVOS = {dt.date(2026, 12, 25), dt.date(2027, 1, 1), dt.date(2027, 1, 6)}
-# Decisión de Juan (13/12/2026): pausa del 15 al 18/12 mientras sale la campaña de clubes desde
-# el mismo dominio. No cuentan como días de envío: la escalera sigue donde se quedó el 14.
-DIAS_SIN_ENVIO = {dt.date(2026, 12, d) for d in (15, 16, 17, 18)}
-# Lunes 21: clubes envía de 9:00 a 11:00 desde la misma cuenta de Zoho; asociaciones empieza a las
-# 11:00 para que nunca haya dos motores a la vez. (En la práctica arranca con la tanda de las 13:00:
-# la de las 8:30 no espera más de una hora.)
-INICIO_DEL_DIA = {dt.date(2026, 12, 21): dt.time(11, 0)}
-
-
-def hora_inicio(dia):
-    return INICIO_DEL_DIA.get(dia, HORA_INICIO)
+# Decisión de Juan (16/12/2026): clubes no envía hasta el 11/01, así que asociaciones sigue desde el
+# jueves 17/12 a las 9:00. Además de fines de semana y festivos, nada el 24 ni el 31 de diciembre.
+DIAS_SIN_ENVIO = {dt.date(2026, 12, d) for d in (15, 16, 24, 31)}
 
 EN_ACTIONS = os.environ.get('GITHUB_ACTIONS') == 'true'
 
@@ -658,7 +650,8 @@ def cupo(dia, control):
     previos = sorted(d for d in cupos if d < dia.isoformat())
     if not previos:
         return ESCALA[0]
-    nivel = ESCALA.index(cupos[previos[-1]])
+    previo = cupos[previos[-1]]
+    nivel = ESCALA.index(previo) if previo in ESCALA else len(ESCALA) - 1
     if previos[-1] not in control.get('incidencias', []):
         nivel = min(nivel + 1, len(ESCALA) - 1)
     return ESCALA[nivel]
@@ -746,8 +739,8 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
         return
 
     est.control.setdefault('cupos', {})[hoy.isoformat()] = objetivo
-    if not simular and ahora().time() < hora_inicio(hoy):  # el cron va en UTC: nunca antes de las 9:00
-        espera = (dt.datetime.combine(hoy, hora_inicio(hoy), TZ) - ahora()).total_seconds()
+    if not simular and ahora().time() < HORA_INICIO:  # el cron va en UTC: nunca antes de las 9:00
+        espera = (dt.datetime.combine(hoy, HORA_INICIO, TZ) - ahora()).total_seconds()
         if espera > 3600:
             print('Demasiado pronto: no se envía.')
             return

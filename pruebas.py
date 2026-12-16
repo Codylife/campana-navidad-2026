@@ -155,11 +155,11 @@ class Calendario(Base):
 
 
 class Paradas(Base):
-    def test_rebotes_de_hoy_por_encima_del_5_por_ciento_paran(self):
+    def test_cuatro_buzones_inexistentes_y_mas_del_10_por_ciento_paran(self):
         self.autorizar()
 
-        def leer(est):   # a los 10 envíos llegan 2 rebotes: 2/20 = 10 % > 5 %
-            for d, _ in self.enviados[:2]:
+        def leer(est):   # a los 5 envíos, 4 rebotes
+            for d, _ in self.enviados[:4]:
                 est.suprimir(d, 'rebote')
             return {}
         self.dia('2026-12-14', leer=leer)
@@ -187,8 +187,8 @@ class Paradas(Base):
         hechos = [d for d, _ in self.enviados]
         self.enviados.clear()
 
-        def leer(est):                              # por la noche rebotan 3 de 30 = 10 %
-            for d in hechos[:3]:
+        def leer(est):                              # por la noche rebotan 4 de 30 = 13 %
+            for d in hechos[:4]:
                 est.suprimir(d, 'rebote')
             return {}
         self.dia('2026-12-21', leer=leer)
@@ -401,6 +401,194 @@ Subject: Factura
 
 Adjunto factura.''')
         self.assertEqual(C.clasificar(m, CONOCIDOS), ('otro', []))
+
+
+def devuelto(motivo, destino='info@asocia.example.org', de='mailer-daemon@mail.zoho.eu', accion='failed'):
+    """Un devuelto como los reales: motivo arriba, informe, y copia de nuestro correo con sus cabeceras."""
+    return msg(f'''From: {de}
+To: asociaciones@codylife.net
+Subject: Undelivered Mail Returned to Sender
+MIME-Version: 1.0
+Content-Type: multipart/report; report-type=delivery-status; boundary="b"
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+A message that you sent could not be delivered. This is a permanent error.
+{destino}, ERROR CODE :{motivo}
+--b
+Content-Type: message/delivery-status
+
+Reporting-MTA: dns; mx.zohomail.eu
+
+Final-Recipient: rfc822; {destino}
+Action: {accion}
+Diagnostic-Code: {motivo}
+--b
+Content-Type: message/rfc822
+
+From: asociaciones@codylife.net
+To: {destino}
+Subject: x
+Authentication-Results: spf=pass dkim=pass dmarc=pass policy blocked spam
+
+BAJA
+--b--''')
+
+
+class Freno(Base):
+    """Decisión de Juan, 16/12/2026."""
+
+    LLENO = '552 5.2.2 Mailbox is full / Blocks limit exceeded / Inode limit exceeded'
+    BUZON = [LLENO,
+             '550 - 5.5.0 Requested action not taken: mailbox unavailable (S2017062302). [MI3PEPF00008495.eurprd03.prod.outlook.com]',
+             '550 5.1.1 <x@y.example>: Recipient address rejected: User unknown (in reply to RCPT TO command)',
+             '550-5.1.1 The email account that you tried to reach does not exist.',
+             '452 4.2.2 The recipient mailbox is over quota',
+             '550 No such user here (mx1.antispam.example)']
+    BLOQUEO = ['554 -  5.1.8 Sender Address Blocked',
+               '550 5.7.1 Unfortunately, messages from [136.143.169.17] weren\'t sent. Part of their network is on our block list (S3140).',
+               '550-5.7.26 This mail is unauthenticated',
+               '550 5.7.1 Our system has detected that this message is likely unsolicited mail',
+               '554 5.7.1 Service unavailable; Client host blocked using zen.spamhaus.org',
+               '550 Message rejected as spam', '550 rejected due to poor reputation', '550 5.4.6 Unusual sending activity',
+               '550 mailbox unavailable: blocked by policy']
+    DUDOSO = ['550 5.0.0 Error', '554 Transaction failed', '550 5.4.1 Recipient address rejected: Access denied']
+
+    def test_que_es_cada_devuelto(self):
+        for tipo, casos in (('buzon', self.BUZON), ('bloqueo', self.BLOQUEO), ('dudoso', self.DUDOSO)):
+            for caso in casos:
+                for de in ('mailer-daemon@mail.zoho.eu', 'MAILER-DAEMON@mx.example.com'):
+                    with self.subTest(tipo=tipo, caso=caso, de=de):
+                        self.assertEqual(C.tipo_devuelto(devuelto(caso, de=de)), tipo)
+
+    def _tratar(self, *mensajes):
+        est = C.Estado()
+        cuenta = dict.fromkeys(('zoho', 'bloqueo', 'rebote', 'baja', 'respuesta', 'automatica', 'otro', 'nuevos_suprimidos'), 0)
+        for m in mensajes:
+            C.tratar(est, m, CONOCIDOS, cuenta)
+        return est, cuenta
+
+    def test_lleno_o_inexistente_suprime_y_no_es_aviso_de_zoho(self):
+        for caso in self.BUZON:
+            with self.subTest(caso=caso):
+                est, c = self._tratar(devuelto(caso))
+                self.assertEqual([(s['email'], s['motivo']) for s in est.supresion], [('info@asocia.example.org', 'rebote')])
+                self.assertEqual((c['zoho'], c['bloqueo']), (0, 0))
+
+    def test_todo_bloqueo_devuelto_se_cuenta_para_parar(self):
+        for caso in self.BLOQUEO:
+            for de in ('mailer-daemon@mail.zoho.eu', 'MAILER-DAEMON@mx.example.com'):
+                with self.subTest(caso=caso, de=de):
+                    _, c = self._tratar(devuelto(caso, de=de))
+                    self.assertGreaterEqual(c['zoho'] + c['bloqueo'], 1)
+
+    def test_devuelto_de_un_reenvio_ajeno_no_suprime_ni_para(self):
+        est, c = self._tratar(devuelto(self.BUZON[2], destino='interno@club.example.com', de='MAILER-DAEMON@mo555.mail-out.ovh.net'))
+        self.assertEqual(est.supresion, [])
+        self.assertEqual((c['zoho'], c['bloqueo'], c['rebote']), (0, 0, 0))
+
+    def test_un_solo_bloqueo_para_y_no_sube_el_cupo(self):
+        self.autorizar()
+        self.dia('2026-12-14', leer=lambda e: {'bloqueo': 1 if self.enviados else 0})
+        self.assertEqual(len(self.enviados), 5)
+        est = C.Estado()
+        self.assertTrue(est.control['parado'])
+        self.assertIn('2026-12-14', est.control['incidencias'])
+
+    def test_no_se_reanuda_con_algo_sin_revisar(self):
+        est = C.Estado()
+        est.control['parado'] = True
+        est.guardar()
+        for clave in ('bloqueo', 'zoho'):
+            with self.assertRaises(SystemExit):
+                C.orden_reanudar(leer=lambda e: {clave: 1})
+            self.assertTrue(C.Estado().control['parado'])
+
+    def test_los_bordes_del_umbral(self):
+        self.assertFalse(C.supera_umbral(2, 30), 'el caso del 16/12')
+        self.assertFalse(C.supera_umbral(3, 5), 'menos de 4 nunca para')
+        self.assertFalse(C.supera_umbral(4, 40), '10 % justo no lo supera')
+        self.assertTrue(C.supera_umbral(4, 39))
+        self.assertFalse(C.supera_umbral(6, 60))
+        self.assertTrue(C.supera_umbral(7, 60))
+        self.assertFalse(C.supera_umbral(1, 5, 1), 'un dudoso suelto: como antes')
+        self.assertTrue(C.supera_umbral(2, 30, 2), 'dos dudosos de 30: como antes')
+
+    def test_dos_dudosos_paran(self):
+        self.autorizar()
+
+        def leer(est):
+            for d, _ in self.enviados[:2]:
+                est.suprimir(d, 'rebote-dudoso')
+            return {}
+        self.dia('2026-12-14', leer=leer)
+        self.assertEqual(len(self.enviados), 5)
+        self.assertTrue(C.Estado().control['parado'])
+
+
+class ImapFalso:
+    """Un buzón con carpetas; guarda qué se ha leído."""
+    def __init__(self, carpetas):
+        self.c, self.leidos = carpetas, []
+
+    def __call__(self, *a, **k):
+        return self
+
+    def login(self, *a):
+        pass
+
+    logout = login
+
+    def select(self, nombre, readonly=False):
+        assert readonly, 'el buzón solo se abre en lectura'
+        self.n = nombre.strip('"')
+        return ('OK' if self.n in self.c else 'NO'), [b'']
+
+    def response(self, _):
+        return 'UIDVALIDITY', [b'1']
+
+    def uid(self, orden, *a):
+        if orden == 'search':
+            self.criterio = a[1]
+            return 'OK', [' '.join(map(str, self.c[self.n])).encode()]
+        self.leidos.append((self.n, int(a[0])))
+        return 'OK', [(b'', self.c[self.n][int(a[0])].as_bytes())]
+
+
+class Carpetas(Base):
+    def leer(self, carpetas):
+        est = C.Estado()
+        est.registro = [{'fecha_hora': '', 'dia': '2026-12-14', 'email': 'info@asocia.example.org', 'plantilla': '',
+                         'resultado': 'enviado', 'detalle': ''}]
+        falso = ImapFalso(carpetas)
+        antes, pw = C.imaplib.IMAP4_SSL, C.contrasena_zoho
+        C.imaplib.IMAP4_SSL, C.contrasena_zoho = falso, lambda: 'x'
+        try:
+            primera = C.leer_buzon(est)
+            n = len(falso.leidos)
+            C.leer_buzon(est)
+            self.assertEqual(len(falso.leidos), n, 'nada se trata dos veces')
+        finally:
+            C.imaplib.IMAP4_SSL, C.contrasena_zoho = antes, pw
+        return est, primera
+
+    def test_ve_un_bloqueo_en_cualquiera_de_las_tres(self):
+        for carpeta in ('INBOX', 'Notification', 'Correo no deseado'):
+            with self.subTest(carpeta=carpeta):
+                c = {'INBOX': {}, 'Notification': {}, 'Correo no deseado': {}}
+                c[carpeta] = {7: devuelto('550 5.7.1 blocked', de='MAILER-DAEMON@mx.example.com')}
+                _, cuenta = self.leer(c)
+                self.assertEqual(cuenta['bloqueo'], 1)
+
+    def test_cada_carpeta_lleva_su_marca(self):
+        est, _ = self.leer({'INBOX': {9: devuelto(Freno.LLENO)}, 'Notification': {2: devuelto(Freno.LLENO)}, 'Correo no deseado': {}})
+        self.assertEqual(est.control['ultimo_uid'], 9)
+        self.assertEqual(est.control['carpetas']['Notification']['ultimo_uid'], 2)
+
+    def test_si_falta_una_carpeta_da_error(self):
+        with self.assertRaises(C.CarpetaIlegible):
+            self.leer({'INBOX': {}, 'Notification': {}})
 
 
 class Mensaje(unittest.TestCase):

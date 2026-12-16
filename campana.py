@@ -15,7 +15,8 @@ Reglas que este fichero garantiza:
   · Un correo por asociación, con un solo destinatario en el To. Nunca copia oculta.
   · Nada a asociaciones si el fichero `autorizado` del estado no dice exactamente «si».
   · Rebotes, bajas y respuestas humanas no vuelven a recibir nada (lista de supresión).
-  · Se para sola si los rebotes del día pasan del 5 % o si Zoho rechaza envíos, y avisa.
+  · Se para sola, y avisa, si los buzones inexistentes o llenos pasan del 10 % del día (y son 4 o
+    más), o al primer rechazo por spam o bloqueo, o si Zoho rechaza envíos.
   · La contraseña y la clave nunca se imprimen; los contactos y el registro solo existen
     cifrados en disco (se descifran en memoria).
   · En la salida (logs de GitHub Actions) solo hay recuentos, nunca direcciones.
@@ -61,8 +62,13 @@ HORA_INICIO = dt.time(9, 0)
 HORA_TOPE = dt.time(20, 0)             # no se empieza un correo después de esta hora
 PAUSA = (240, 255)                     # segundos, aleatoria entre correos: 14-15 por hora
 LIMITE_TANDA_MIN = 305                 # el trabajo de Actions muere a las 6 h
-UMBRAL_REBOTES = 0.05
-MINIMO_DENOMINADOR = 20                # con pocos envíos, 1 rebote no es un 50 %
+# Freno por rebotes (decisión de Juan, 16/12/2026). Buzón inexistente o lleno: para si supera el 10 %
+# del día Y son al menos 4. Devuelto que no se entiende: el límite de antes, el 5 %.
+# Spam, bloqueo, reputación o aviso de Zoho: para al primero (ver tipo_devuelto).
+UMBRAL_BUZON = 0.10
+MINIMO_BUZON = 4
+UMBRAL_DUDOSOS = 0.05
+MINIMO_DENOMINADOR = 20                # con pocos envíos, 1 dudoso no es un 50 %
 CADA_N_BUZON = 5                       # leer el buzón cada N envíos (unos 20 minutos)
 FESTIVOS = {dt.date(2026, 12, 25), dt.date(2027, 1, 1), dt.date(2027, 1, 6)}
 # Decisión de Juan (13/12/2026): pausa del 15 al 18/12 mientras sale la campaña de clubes desde
@@ -149,6 +155,8 @@ C_CONTACTOS = ['orden', 'email', 'nombre', 'tema', 'provincia', 'plantilla', 'fi
 C_REGISTRO = ['fecha_hora', 'dia', 'email', 'plantilla', 'resultado', 'detalle']
 C_SUPRESION = ['email', 'motivo', 'fecha_hora']
 
+MOTIVOS_REBOTE = ('rebote', 'rechazo', 'rebote-dudoso', 'bloqueo')
+
 
 class Estado:
     def __init__(self):
@@ -193,8 +201,13 @@ class Estado:
         """Rebotes (por buzón o rechazados por Zoho) de los envíos de ese día, y cuántos se intentaron."""
         d = dia.isoformat()
         intentados = {r['email'] for r in self.registro if r['dia'] == d and r['resultado'] in ('enviado', 'rechazado')}
-        rebotes = {s['email'] for s in self.supresion if s['motivo'] in ('rebote', 'rechazo')} & intentados
+        rebotes = {s['email'] for s in self.supresion if s['motivo'] in MOTIVOS_REBOTE} & intentados
         return len(rebotes), len(intentados)
+
+    def dudosos_de(self, dia):
+        d = dia.isoformat()
+        return len({s['email'] for s in self.supresion if s['motivo'] == 'rebote-dudoso'}
+                   & {r['email'] for r in self.registro if r['dia'] == d})
 
 
 def persistir():
@@ -254,7 +267,8 @@ def enviar_uno(destino, plantilla):
             return 'enviado', ''
         except smtplib.SMTPRecipientsRefused as e:
             codigo, texto = next(iter(e.recipients.values())) if e.recipients else (0, b'')
-            if not re.search(rb'\b5\.1\.\d', texto or b''):     # límite o bloqueo: no es el destinatario
+            # 5.1.7 y 5.1.8 son bloqueo del REMITENTE; sin 5.1.x, límite o bloqueo: no es el destinatario
+            if not re.search(rb'\b5\.1\.(?![78]\b)\d', texto or b'') or re.search(rb'\bblocked\b|spam', texto, re.I):
                 raise Parada(f'Zoho rechaza el envío ({codigo})')
             return 'rechazado', f'destinatario rechazado {codigo}'
         except smtplib.SMTPAuthenticationError as e:
@@ -436,6 +450,71 @@ def son_de_github(ips):
     return all(_en_redes(ip, vivas) for ip in fuera)
 
 
+# ─── Qué dice cada correo devuelto (decisión de Juan, 16/12/2026) ──────────────────────────
+# «buzon»: no existe o está lleno. «bloqueo»: spam, reputación o bloqueo; para al primero.
+# «dudoso»: no se entiende; conserva el límite de antes. Si hay señales de las dos cosas, es bloqueo.
+RE_D_BLOQUEO = re.compile(
+    r'\b5\.7\.\d+|\b5\.1\.[78]\b|\b5\.4\.6\b|\b550[- ]+SC-00\d')
+RE_D_BLOQUEO_PALABRAS = re.compile(
+    r'\bspam|\bjunk\b|black ?list|block ?list|\bunblock|\bblock(ed|ing)?\b|\bbloque(o|ad[oa])\b|reputa[tc]i[oó]?n?'
+    r'|unsolicited|\bbulk\b|\bpolicy\b|\bpol[ií]tica\b|\b(rate|sending|hourly|daily) limit|too many|throttl|\babus'
+    r'|\bRBL\b|DNSBL|\bSPF\b|\bDKIM\b|\bDMARC\b|unauthenticated|suspicious|\bvirus|\bmalware|\bphish'
+    r'|content (was )?reject|\bbanned\b|\bsuspended sender|\bS31[45]0\b', re.I)
+RE_D_LISTAS = re.compile(r'spamhaus|spamcop', re.I)
+RE_D_BUZON = re.compile(
+    r'\b5\.1\.(1|10)\b|\b5\.2\.2\b'
+    r'|user unknown|unknown (user|recipient|mailbox|address)|(user|recipient|mailbox|address) unknown'
+    r'|no such (user|recipient|mailbox|address|person)|no mailbox here|invalid (recipient|mailbox)'
+    r'|\b(user|mailbox|address|account|recipient)\b[^\n]{0,80}?\b(not found|does ?n.?t exist|does not exist|'
+    r'unavailable|couldn.t be found|could not be found|is disabled|is inactive)'
+    r'|(mailbox|inbox|buz[oó]n)( is| est[aá])? (full|lleno)|over ?quota|quota (is )?exceeded|exceeded[^\n]{0,30}quota'
+    r'|out of storage|(buz[oó]n|usuario|direcci[oó]n|cuenta)\b[^\n]{0,60}\bno existe', re.I)
+RE_D_COPIA = re.compile(r'^\s*-{3,}.*(copy|copia|original|returned|header|message).*$|^(return-path|received):', re.I | re.M)
+RE_D_SERVIDOR = re.compile(r'\b[\w\-]+(\.[\w\-]+)*\.[a-z]{2,}\b', re.I)
+
+
+def diagnostico_de(msg):
+    """Solo el motivo de la devolución: nunca la copia de nuestro correo, que habla de SPF y DKIM."""
+    partes = []
+
+    def ver(p):
+        ct = p.get_content_type()
+        if ct in ('message/rfc822', 'text/rfc822-headers'):
+            return
+        if ct == 'message/delivery-status':
+            partes.append(str(p))
+        elif p.is_multipart():
+            for h in p.get_payload():
+                ver(h)
+        elif ct in ('text/plain', 'text/html'):
+            c = _contenido(p)
+            partes.append(RE_D_COPIA.split(re.sub(r'<[^>@]+>', ' ', c) if ct == 'text/html' else c, maxsplit=1)[0])
+    ver(msg)
+    return re.sub(r'\s+', ' ', ' '.join(partes))
+
+
+def es_devuelto(msg):
+    de = parseaddr(str(msg.get('From', '')))[1].lower()
+    return (msg.get_content_type() == 'multipart/report'
+            and 'delivery-status' in str(msg.get('Content-Type', '')).lower()) \
+        or re.match(r'(mailer-daemon|postmaster|mail-daemon|mailerdaemon)@', de) is not None \
+        or RE_REBOTE_ASUNTO.search(str(msg.get('Subject', ''))) is not None
+
+
+def tipo_devuelto(msg):
+    """'buzon' | 'bloqueo' | 'dudoso' de un correo devuelto."""
+    t = diagnostico_de(msg)
+    if RE_D_LISTAS.search(t):
+        return 'bloqueo'
+    t = RE_D_SERVIDOR.sub(' ', RE_CORREO.sub(' ', t))     # «mx.antispam.example» no es un rechazo por spam
+    if RE_D_BLOQUEO.search(t) or RE_D_BLOQUEO_PALABRAS.search(t):
+        return 'bloqueo'
+    return 'buzon' if RE_D_BUZON.search(t) else 'dudoso'
+
+
+MOTIVO_DEVUELTO = {'buzon': 'rebote', 'dudoso': 'rebote-dudoso', 'bloqueo': 'bloqueo'}
+
+
 def clasificar(msg, conocidos):
     """('rebote'|'automatica'|'baja'|'respuesta'|'otro', [correos])
 
@@ -448,7 +527,9 @@ def clasificar(msg, conocidos):
     de_sistema = re.match(r'(mailer-daemon|postmaster|mail-daemon|mailerdaemon)@', de) is not None
 
     de_zoho = RE_DE_ZOHO.search(de) is not None and de not in conocidos
-    if de_zoho and RE_BLOQUEO.search(asunto + '\n' + texto_de(msg)):
+    # «Mailbox is full / Blocks limit exceeded» es un buzón lleno, no un límite de Zoho.
+    buzon = es_devuelto(msg) and tipo_devuelto(msg) == 'buzon'
+    if de_zoho and not buzon and RE_BLOQUEO.search(asunto + '\n' + texto_de(msg)):
         return 'zoho', []
     if de_zoho and RE_ACCESO.search(asunto):
         texto = texto_de(msg)
@@ -503,32 +584,59 @@ def clasificar(msg, conocidos):
     return 'respuesta', quien   # dudosa: cuenta como baja (decisión del responsable)
 
 
+def tratar(est, msg, conocidos, cuenta):
+    """Aplica lo que dice un correo del buzón: rebote, BAJA y respuesta suprimen."""
+    clase, quienes = clasificar(msg, conocidos)
+    cuenta[clase] += 1
+    motivo = {'rebote': 'rebote', 'baja': 'baja', 'respuesta': 'respuesta'}.get(clase)
+    if clase != 'zoho' and es_devuelto(msg):
+        tipo = tipo_devuelto(msg)
+        cuenta['bloqueo'] += tipo == 'bloqueo'
+        if clase == 'rebote':
+            motivo = MOTIVO_DEVUELTO[tipo]
+    for q in quienes:
+        if motivo and est.suprimir(q, motivo):
+            cuenta['nuevos_suprimidos'] += 1
+
+
+class CarpetaIlegible(Exception):
+    """No se pudo abrir una carpeta del buzón: se para en error, nunca se da por vacía."""
+
+
+CARPETAS = ('INBOX', 'Notification', 'Correo no deseado')     # Zoho reparte ahí los devueltos
+
+
 def leer_buzon(est):
     """Procesa los correos nuevos (en solo lectura: no los marca como leídos). Devuelve recuentos."""
     conocidos = set(est.enviados())
-    cuenta = {'zoho': 0, 'rebote': 0, 'baja': 0, 'respuesta': 0, 'automatica': 0, 'otro': 0, 'nuevos_suprimidos': 0}
+    cuenta = {'zoho': 0, 'bloqueo': 0, 'rebote': 0, 'baja': 0, 'respuesta': 0, 'automatica': 0, 'otro': 0,
+              'nuevos_suprimidos': 0}
     im = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PUERTO, ssl_context=ssl.create_default_context())
     try:
         im.login(REMITE, contrasena_zoho())
-        im.select('INBOX', readonly=True)
-        _, v = im.response('UIDVALIDITY')
-        uidvalidity = v[0].decode() if v and v[0] else None
-        desde = est.control.get('ultimo_uid', 0) if est.control.get('uidvalidity') == uidvalidity else 0
-        _, datos = im.uid('search', None, f'UID {desde + 1}:*')
-        uids = [int(u) for u in datos[0].split() if int(u) > desde]
-        for uid in uids:
-            _, d = im.uid('fetch', str(uid), '(BODY.PEEK[])')
-            crudo = next((x[1] for x in d if isinstance(x, tuple)), None)
-            if crudo:
-                msg = email.message_from_bytes(crudo, policy=email.policy.default)
-                clase, quienes = clasificar(msg, conocidos)
-                cuenta[clase] += 1
-                motivo = {'rebote': 'rebote', 'baja': 'baja', 'respuesta': 'respuesta'}.get(clase)
-                for q in quienes:
-                    if motivo and est.suprimir(q, motivo):
-                        cuenta['nuevos_suprimidos'] += 1
-            est.control['ultimo_uid'] = max(est.control.get('ultimo_uid', 0), uid)
-        est.control['uidvalidity'] = uidvalidity
+        for carpeta in CARPETAS:
+            # INBOX conserva su marca de siempre; las demás, cada una la suya.
+            marca = est.control if carpeta == 'INBOX' else \
+                est.control.setdefault('carpetas', {}).setdefault(carpeta, {'uidvalidity': None, 'ultimo_uid': 0})
+            if im.select(f'"{carpeta}"', readonly=True)[0] != 'OK':
+                raise CarpetaIlegible(carpeta)
+            _, v = im.response('UIDVALIDITY')
+            uidvalidity = v[0].decode() if v and v[0] else None
+            if marca.get('uidvalidity') != uidvalidity:
+                marca['ultimo_uid'] = 0
+            desde = marca.get('ultimo_uid', 0)
+            # La primera vez que se abre una carpeta nueva, solo lo llegado desde que empezó la campaña.
+            criterio = f'UID {desde + 1}:*' if desde or carpeta == 'INBOX' else f'SINCE {PRIMER_DIA:%d-%b-%Y}'
+            ok, datos = im.uid('search', None, criterio)
+            if ok != 'OK':
+                raise CarpetaIlegible(carpeta)
+            for uid in sorted(int(u) for u in (datos[0] or b'').split() if int(u) > desde):
+                _, d = im.uid('fetch', str(uid), '(BODY.PEEK[])')
+                crudo = next((x[1] for x in d if isinstance(x, tuple)), None)
+                if crudo:
+                    tratar(est, email.message_from_bytes(crudo, policy=email.policy.default), conocidos, cuenta)
+                marca['ultimo_uid'] = max(marca.get('ultimo_uid', 0), uid)
+            marca['uidvalidity'] = uidvalidity
         est.control['automaticas'] = est.control.get('automaticas', 0) + cuenta['automatica']
     finally:
         try:
@@ -562,8 +670,11 @@ def ultimo_dia_con_envios(est, antes_de):
     return dt.date.fromisoformat(dias[-1]) if dias else None
 
 
-def supera_umbral(reb, total):
-    return reb / max(total, MINIMO_DENOMINADOR) > UMBRAL_REBOTES
+def supera_umbral(reb, total, dudosos=0):
+    """`reb` son todos los rebotes del día; `dudosos`, los que no se entienden (incluidos en `reb`)."""
+    buzon = reb - dudosos
+    return (buzon >= MINIMO_BUZON and buzon / max(total, 1) > UMBRAL_BUZON) \
+        or dudosos / max(total, MINIMO_DENOMINADOR) > UMBRAL_DUDOSOS
 
 
 # ─── Órdenes ───────────────────────────────────────────────────────────────────────────────
@@ -607,6 +718,8 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
         est.guardar()
         if c.get('zoho'):
             parar(est, 'ha llegado un aviso de Zoho al buzón', resumen_texto(est), zoho=True)
+        if c.get('bloqueo'):
+            parar(est, 'un correo devuelto por spam o bloqueo', resumen_texto(est), zoho=True)
         return c
 
     print('Buzón:', json.dumps(revisar_buzon(), ensure_ascii=False))
@@ -618,7 +731,7 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
     previo = ultimo_dia_con_envios(est, hoy)
     if previo:
         reb, tot = est.rebotes_de(previo)
-        if supera_umbral(reb, tot):
+        if supera_umbral(reb, tot, est.dudosos_de(previo)):
             parar(est, f'rebotes del {previo:%d/%m}: {reb} de {tot}', resumen_texto(est))
     if falta == 0:
         return
@@ -669,7 +782,7 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
             revisar_buzon()
             reb, tot = est.rebotes_de(hoy)
             print(f'  {tot} intentados hoy, {reb} rebotes')
-            if supera_umbral(reb, tot):
+            if supera_umbral(reb, tot, est.dudosos_de(hoy)):
                 parar(est, f'rebotes de hoy: {reb} de {tot}', resumen_texto(est, hoy))
         if i < len(lote):
             dormir(random.uniform(*PAUSA))
@@ -692,7 +805,7 @@ def resumen_texto(est, dia=None):
         lineas.append(f'Hoy ({dia:%d/%m}): {tot} intentados, {reb} rebotes conocidos por ahora.')
     lineas += [f'Total enviados: {sum(1 for r in est.registro if r["resultado"] == "enviado")} de {len(est.contactos)} contactos.',
                f'Pendientes: {len(est.pendientes())}.',
-               f'Rebotes: {motivos.get("rebote", 0) + motivos.get("rechazo", 0)} · Bajas (BAJA): {motivos.get("baja", 0)} · '
+               f'Rebotes: {sum(motivos.get(m, 0) for m in MOTIVOS_REBOTE)} · Bajas (BAJA): {motivos.get("baja", 0)} · '
                f'Respuestas de personas (dudosas, tratadas como baja): {motivos.get("respuesta", 0)}.',
                f'Respuestas automáticas (no cuentan como baja): {est.control.get("automaticas", 0)}.',
                'Las respuestas de personas pueden ser interés: léelas en el buzón.']
@@ -720,7 +833,10 @@ def orden_estado():
 
 def orden_reanudar(leer=None):
     est = Estado()
-    (leer or leer_buzon)(est)          # lo que ya está en el buzón se da por visto
+    c = (leer or leer_buzon)(est)
+    if c.get('zoho') or c.get('bloqueo'):      # algo nuevo que nadie ha mirado: primero, la orden «buzon»
+        raise SystemExit('Hay un aviso de Zoho o un bloqueo sin revisar: no se reanuda ni se guarda nada.')
+    print('Buzón:', json.dumps(c, ensure_ascii=False))
     est.control.update(parado=False, motivo='', reanudado_el=ahora().isoformat(timespec='seconds'))
     est.guardar()
     print('Campaña reanudada.')

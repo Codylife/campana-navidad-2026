@@ -28,7 +28,9 @@ de envío anterior no tuvo rechazos ni avisos de Zoho. No envía nada si `estado
 ## Paradas automáticas
 
 Se para sola y avisa si Zoho rechaza un envío (sin reintentar), si llega al buzón un aviso de Zoho
-o si los rebotes de un día pasan del 5 %. Si el aviso no se puede mandar por Zoho, la ejecución
+o un correo devuelto por spam, bloqueo o reputación (al primero), o si los buzones inexistentes o
+llenos de un día pasan del 10 % y son 4 o más (los devueltos que no se entienden, el 5 %). Lee la
+bandeja de entrada, «Notification» y «Correo no deseado». Si el aviso no se puede mandar por Zoho, la ejecución
 acaba en error y avisa GitHub. No vuelve a enviar hasta `reanudar` (Actions → Run workflow).
 
 ## Secretos que necesita (Settings → Secrets and variables → Actions)

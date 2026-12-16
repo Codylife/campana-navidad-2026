@@ -22,7 +22,8 @@ logs de Actions solo salen recuentos.
 ## Calendario
 
 Laborables, de 9:00 a 20:00 de España, nunca más de 15 correos por hora y **60 al día como máximo**
-(Juan, 16/12/2026), desde el jueves 17/12. Nada en sábado ni domingo, ni el 24, 25 y 31 de diciembre,
+(Juan, 16/12/2026), desde el jueves 17/12; **100 al día desde el viernes 18 solo si el 17 no hay
+rechazos ni avisos de Zoho** (si los hay, sigue en 60). Nada en sábado ni domingo, ni el 24, 25 y 31 de diciembre,
 ni el 1 y el 6 de enero. Último día: 7 de enero (el cupón NAVIDAD20 caduca el 8). No envía nada si `estado/autorizado` no dice `si`.
 
 ## Paradas automáticas

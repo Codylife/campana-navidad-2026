@@ -17,7 +17,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import campana as C  # noqa: E402
 
-N_CONTACTOS = 400
+N_CONTACTOS = 600
 
 
 def msg(crudo):
@@ -37,7 +37,8 @@ class Base(unittest.TestCase):
         self.enviados = []
         self.avisos = []
         self._avisar = C.avisar
-        C.avisar = lambda a, c: self.avisos.append(a) or True
+        self.cuerpos = []
+        C.avisar = lambda a, c: self.avisos.append(a) or self.cuerpos.append(c) or True
 
     def tearDown(self):
         C.avisar = self._avisar
@@ -75,9 +76,9 @@ class Calendario(Base):
     def test_la_escala_sube_si_no_hay_incidencias(self):
         self.autorizar()
         for fecha, n in {'2026-12-11': 0, '2026-12-12': 0, '2026-12-14': 30, '2026-12-15': 0, '2026-12-16': 0,
-                         '2026-12-17': 60, '2026-12-18': 60, '2026-12-19': 0, '2026-12-20': 0, '2026-12-21': 60,
-                         '2026-12-24': 0, '2026-12-25': 0, '2026-12-28': 60, '2026-12-31': 0, '2027-01-01': 0,
-                         '2027-01-04': 60, '2027-01-06': 0, '2027-01-08': 0}.items():
+                         '2026-12-17': 60, '2026-12-18': 100, '2026-12-19': 0, '2026-12-20': 0, '2026-12-21': 100,
+                         '2026-12-24': 0, '2026-12-25': 0, '2026-12-28': 100, '2026-12-31': 0, '2027-01-01': 0,
+                         '2027-01-04': 100, '2027-01-06': 0, '2027-01-08': 0}.items():
             antes = len(self.enviados)
             self.dia(fecha)
             self.assertEqual(len(self.enviados) - antes, n, fecha)
@@ -93,7 +94,8 @@ class Calendario(Base):
         C.orden_reanudar(leer=lambda e: {})
         antes = len(self.enviados)
         self.dia('2026-12-17')
-        self.assertEqual(len(self.enviados) - antes, 30, 'se queda en la cifra del día anterior')
+        self.assertEqual(len(self.enviados) - antes, 60, 'el jueves 17 son 60')
+        self.assertEqual(C.cupo(dt.date(2026, 12, 15), {'cupos': {'2026-12-14': 30}}), 0)
 
     def test_aviso_de_zoho_de_la_noche_para_y_no_sube(self):
         self.autorizar()
@@ -104,7 +106,7 @@ class Calendario(Base):
         self.assertTrue(C.Estado().control['parado'])
         C.orden_reanudar(leer=lambda e: {})
         self.dia('2026-12-22')
-        self.assertEqual(len(self.enviados), 30)
+        self.assertEqual(len(self.enviados), 60, 'sigue en 60, no sube a 100')
 
     def test_si_el_resumen_no_sale_se_para(self):
         self.autorizar()
@@ -149,6 +151,73 @@ class Calendario(Base):
         self.dia('2026-12-25')
         self.dia('2026-12-11')
         self.assertEqual(self.enviados, [])
+
+
+class Subida(Base):
+    """Juan, 16/12/2026: 100 al día desde el viernes 18 solo si el jueves 17 no hubo rechazo ni aviso de Zoho."""
+
+    def setUp(self):
+        super().setUp()
+        self.autorizar()
+        est = C.Estado()
+        est.control['cupos'] = {'2026-12-14': 30}
+        est.guardar()
+
+    def cuantos(self, dia, **k):
+        n = len(self.enviados)
+        self.dia(dia, **k)
+        return len(self.enviados) - n
+
+    def reanuda(self):
+        C.orden_reanudar(leer=lambda e: {})
+
+    def test_jueves_limpio_sube_y_el_informe_lo_dice(self):
+        self.assertEqual(self.cuantos('2026-12-17'), 60)
+        self.assertEqual(self.avisos, ['Resumen del 17/12 · SÍ sube a 100 desde mañana'])
+        self.assertIn('RITMO: SÍ, 100 al día', self.cuerpos[0])
+        self.assertEqual([self.cuantos(d) for d in ('2026-12-18', '2026-12-19', '2026-12-21')], [100, 0, 100])
+
+    def test_aviso_de_zoho_el_jueves_se_queda_en_60(self):
+        self.cuantos('2026-12-17', leer=lambda e: {'zoho': 1 if self.enviados else 0})
+        self.assertIn('RITMO: NO se sube a 100', self.cuerpos[-1])
+        self.reanuda()
+        self.cuantos('2026-12-17')                     # completa el jueves
+        self.assertIn('NO sube a 100', self.avisos[-1])
+        self.assertEqual([self.cuantos(d) for d in ('2026-12-18', '2026-12-21', '2026-12-22')], [60, 60, 60])
+
+    def test_aviso_de_zoho_antes_del_primer_envio_del_jueves(self):
+        self.assertEqual(self.cuantos('2026-12-17', leer=lambda e: {'zoho': 1}), 0)
+        self.reanuda()
+        self.assertEqual(self.cuantos('2026-12-17'), 60)
+        self.assertIn('NO sube a 100', self.avisos[-1])
+        self.assertEqual(self.cuantos('2026-12-18'), 60)
+
+    def test_un_solo_destinatario_rechazado_el_jueves_se_queda_en_60(self):
+        def enviar(d, p):
+            self.enviar(d, p)
+            return ('rechazado', 'x') if len(self.enviados) == 7 else ('enviado', '')
+        self.cuantos('2026-12-17', enviar=enviar)
+        self.assertIn('NO sube a 100', self.avisos[-1])
+        self.assertIn('Zoho rechazó 1', self.cuerpos[-1])
+        self.assertEqual(self.cuantos('2026-12-18'), 60)
+
+    def test_aviso_que_llega_la_noche_del_jueves(self):
+        self.cuantos('2026-12-17')
+        self.assertEqual(self.cuantos('2026-12-18', leer=lambda e: {'bloqueo': 1}), 0)
+        self.assertIn('RITMO: NO se sube a 100', self.cuerpos[-1])
+        self.reanuda()
+        self.assertEqual(self.cuantos('2026-12-18'), 60)
+
+    def test_si_el_jueves_no_se_envia_no_sube(self):
+        self.assertEqual(self.cuantos('2026-12-18'), 60)
+
+    def test_un_buzon_inexistente_no_es_rechazo_de_zoho(self):
+        def leer(est):
+            if self.enviados:
+                est.suprimir(self.enviados[0][0], 'rebote')
+            return {}
+        self.cuantos('2026-12-17', leer=leer)
+        self.assertEqual(self.cuantos('2026-12-18'), 100)
 
 
 class Paradas(Base):

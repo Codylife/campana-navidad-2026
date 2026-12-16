@@ -55,7 +55,11 @@ TZ = ZoneInfo('Europe/Madrid')
 # Ritmo del 11/12/2026, tras el bloqueo de Zoho por velocidad (50 en menos de una hora).
 # Laborables de 9:00 a 20:00 de España y nunca más de 15 por hora (pausa mínima de 240 s).
 # El cupo sube un escalón por día SOLO si el anterior no tuvo rechazos ni avisos de Zoho.
-ESCALA = [30, 60]                      # 60 al día como máximo (decisión de Juan, 16/12/2026)
+ESCALA = [30, 60]
+# Decisión de Juan (16/12/2026): 100 al día desde el viernes 18 SOLO si el jueves 17 se envió y no hubo
+# ningún rechazo ni aviso de Zoho. Si lo hubo, se queda en 60. Una incidencia posterior también baja a 60.
+SUBIDA = 100
+DIA_EXAMEN = dt.date(2026, 12, 17)
 PRIMER_DIA = dt.date(2026, 12, 14)
 ULTIMO_DIA = dt.date(2027, 1, 7)       # el cupón NAVIDAD20 caduca el 8/01
 HORA_INICIO = dt.time(9, 0)
@@ -185,6 +189,19 @@ class Estado:
     def pendientes(self):
         quitar = self.ya_tratados() | self.suprimidos()
         return [c for c in sorted(self.contactos, key=lambda c: int(c['orden'])) if c['email'] not in quitar]
+
+    def motivo_para_no_subir(self):
+        """'' si el día de examen fue limpio; si no, por qué el cupo se queda en 60."""
+        d = DIA_EXAMEN.isoformat()
+        if not any(r['dia'] == d for r in self.registro):
+            return f'el {DIA_EXAMEN:%d/%m} no se ha enviado nada'
+        n = sum(1 for r in self.registro if r['dia'] == d and r['resultado'] == 'rechazado')
+        if n:
+            return f'Zoho rechazó {n} envío(s) el {DIA_EXAMEN:%d/%m}'
+        malos = sorted({x for x in self.control.get('incidencias', []) if x >= d})
+        if malos:
+            return 'hubo un rechazo, bloqueo o aviso de Zoho (día de envío: ' + ', '.join(malos) + ')'
+        return ''
 
     def hechos_hoy(self, dia):
         return sum(1 for r in self.registro if r['dia'] == dia.isoformat() and r['resultado'] in ('enviado', 'rechazado'))
@@ -640,13 +657,15 @@ def leer_buzon(est):
 
 # ─── Calendario ────────────────────────────────────────────────────────────────────────────
 
-def cupo(dia, control):
-    """Cupo del día según la escala y lo que pasó el último día de envío."""
+def cupo(dia, control, subida=False):
+    """Cupo del día según la escala y lo que pasó el último día de envío; `subida`: el examen fue limpio."""
     if dia.weekday() >= 5 or dia in FESTIVOS or dia in DIAS_SIN_ENVIO or not PRIMER_DIA <= dia <= ULTIMO_DIA:
         return 0
     cupos = control.get('cupos', {})
     if dia.isoformat() in cupos:
         return cupos[dia.isoformat()]
+    if dia >= DIA_EXAMEN:                      # desde el jueves 17: 60, o 100 si el examen fue limpio
+        return SUBIDA if subida and dia > DIA_EXAMEN else ESCALA[-1]
     previos = sorted(d for d in cupos if d < dia.isoformat())
     if not previos:
         return ESCALA[0]
@@ -678,6 +697,11 @@ def parar(est, motivo, resumen='', zoho=False, avisar_correo=True):
     est.control['parado_el'] = ahora().isoformat(timespec='seconds')
     if zoho and est.control.get('cupos'):      # ese día de envío no cuenta para subir de escalón
         est.control.setdefault('incidencias', []).append(max(est.control['cupos']))
+    if zoho:                                   # y también el día en que se ve (puede ser antes del primer envío)
+        hoy = os.environ.get('CAMPANA_DIA') or ahora().date().isoformat()
+        est.control['incidencias'] = sorted(set(est.control.get('incidencias', [])) | {hoy})
+        if hoy >= DIA_EXAMEN.isoformat():
+            resumen = f'RITMO: NO se sube a {SUBIDA} al día; cuando se reanude, sigue a 60.\n\n{resumen}'
     est.guardar()
     ok = avisar_correo and avisar(
         'PARADA: ' + motivo,
@@ -716,7 +740,7 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
         return c
 
     print('Buzón:', json.dumps(revisar_buzon(), ensure_ascii=False))
-    objetivo = cupo(hoy, est.control)
+    objetivo = cupo(hoy, est.control, not est.motivo_para_no_subir())
     falta = max(0, objetivo - est.hechos_hoy(hoy))
     if maximo is not None:
         falta = min(falta, maximo)
@@ -784,8 +808,26 @@ def orden_dia(simular=False, maximo=None, enviar=None, dormir=time.sleep, leer=N
     if est.hechos_hoy(hoy) >= objetivo or not est.pendientes():
         if not simular:
             dormir(PAUSA[0])                   # el resumen también cuenta para el ritmo
-        if not avisar(f'Resumen del {hoy:%d/%m}', resumen_texto(est, hoy)):
+        if not avisar(f'Resumen del {hoy:%d/%m}' + titular_subida(est, hoy),
+                      '\n'.join(texto_subida(est) + [resumen_texto(est, hoy)])):
             parar(est, 'no se pudo enviar el resumen por Zoho', zoho=True, avisar_correo=False)
+
+
+def titular_subida(est, dia):
+    if dia != DIA_EXAMEN:
+        return ''
+    return f' · NO sube a {SUBIDA}, se queda en 60' if est.motivo_para_no_subir() else f' · SÍ sube a {SUBIDA} desde mañana'
+
+
+def texto_subida(est):
+    """Lo que Juan pidió saber en el informe: si se ha subido a 100 o no, y por qué."""
+    if (est.control.get('cupos') or {}).get(DIA_EXAMEN.isoformat()) is None:
+        return []
+    no = est.motivo_para_no_subir()
+    if no:
+        return [f'RITMO: NO se sube a {SUBIDA} al día, se queda en 60. Motivo: {no}.', '']
+    return [f'RITMO: SÍ, {SUBIDA} al día desde el viernes 18/12: sin rechazos ni avisos de Zoho. '
+            'Si llegara alguno después de este informe, vuelve a 60 y te aviso.', '']
 
 
 def resumen_texto(est, dia=None):
@@ -814,7 +856,7 @@ def orden_buzon():
 
 def orden_estado():
     est = Estado()
-    print(resumen_texto(est, ahora().date()))
+    print('\n'.join(texto_subida(est) + [resumen_texto(est, ahora().date())]))
     print('Autorizada:', autorizado(), '· Parada:', est.control.get('parado'), est.control.get('motivo', ''))
     dias = {}
     for r in est.registro:

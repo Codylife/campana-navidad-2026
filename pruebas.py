@@ -514,6 +514,7 @@ class Freno(Base):
              '550 No such user here (mx1.antispam.example)',
              # Los dos del 22/12 que pararon la campaña sin ser spam:
              '554 5.7.1 <info@asocia.example.org>: Relay access denied (mx.serviciodecorreo.es)',
+             '451 4.4.4 Mail received as unauthenticated, incoming to a recipient domain configured in a hosted tenant which has no mail-enabled subscriptions. ATTR5',
              '550-5.1.1 The email account that you tried to reach does not exist. Please try 550-5.1.1 '
              'double-checking the recipient\'s email address for typos or 550-5.1.1 unnecessary spaces. '
              'For more information, go to 550 5.1.1 https://support.google.com/mail/?p=NoSuchUser - gsmtp']
@@ -555,6 +556,27 @@ class Freno(Base):
                 with self.subTest(caso=caso, de=de):
                     _, c = self._tratar(devuelto(caso, de=de))
                     self.assertGreaterEqual(c['zoho'] + c['bloqueo'], 1)
+
+    def test_bloqueo_de_la_otra_campana_no_para(self):
+        """22/12: el buzón es compartido; el «554 5.7.1» de una asociación paró los clubes y al revés."""
+        for caso in self.BLOQUEO:
+            with self.subTest(caso=caso):
+                est, c = self._tratar(devuelto(caso, destino='ajena@otra-campana.example.net'))
+                self.assertEqual(c['bloqueo'], 0)
+                self.assertEqual(est.supresion, [])
+
+    def test_bloqueo_propio_sigue_parando(self):
+        _, c = self._tratar(devuelto('550 Message rejected as spam'))
+        self.assertEqual(c['bloqueo'], 1)
+
+    def test_bloqueo_sin_destinatario_conocido_para_por_si_acaso(self):
+        m = msg('''From: MAILER-DAEMON@mx.example.com
+Subject: Undelivered Mail Returned to Sender
+
+550 Message rejected as spam''')
+        self.assertEqual(C.destinatarios_devuelto(m), set())
+        _, c = self._tratar(m)
+        self.assertEqual(c['bloqueo'], 1)
 
     def test_devuelto_de_un_reenvio_ajeno_no_suprime_ni_para(self):
         est, c = self._tratar(devuelto(self.BUZON[2], destino='interno@club.example.com', de='MAILER-DAEMON@mo555.mail-out.ovh.net'))

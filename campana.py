@@ -477,6 +477,9 @@ RE_D_BLOQUEO_PALABRAS = re.compile(
     r'|\bRBL\b|DNSBL|\bSPF\b|\bDKIM\b|\bDMARC\b|unauthenticated|suspicious|\bvirus|\bmalware|\bphish'
     r'|content (was )?reject|\bbanned\b|\bsuspended sender|\bS31[45]0\b', re.I)
 RE_D_LISTAS = re.compile(r'spamhaus|spamcop', re.I)
+# Microsoft 365 cuando el dominio del destinatario no tiene ningún buzón dado de alta (22/12, paró
+# asociaciones): dice «unauthenticated», pero es un destino muerto, no un bloqueo de nuestro envío.
+RE_D_SIN_BUZONES = re.compile(r'no mail-enabled subscriptions', re.I)
 RE_D_BUZON = re.compile(
     r'\b5\.1\.(1|10)\b|\b5\.2\.2\b'
     r'|user unknown|unknown (user|recipient|mailbox|address)|(user|recipient|mailbox|address) unknown'
@@ -523,6 +526,8 @@ def tipo_devuelto(msg):
     t = diagnostico_de(msg)
     if RE_D_LISTAS.search(t):
         return 'bloqueo'
+    if RE_D_SIN_BUZONES.search(t):
+        return 'buzon'
     t = RE_D_SERVIDOR.sub(' ', RE_CORREO.sub(' ', t))     # «mx.antispam.example» no es un rechazo por spam
     if RE_D_BLOQUEO_PALABRAS.search(t):
         return 'bloqueo'
@@ -603,6 +608,31 @@ def clasificar(msg, conocidos):
     return 'respuesta', quien   # dudosa: cuenta como baja (decisión del responsable)
 
 
+def destinatarios_devuelto(msg):
+    """A quién iba el correo devuelto: el informe DSN o X-Failed-Recipients; si no, el motivo. Vacío si no se sabe."""
+    d = set()
+    for p in msg.walk():
+        if p.get_content_type() == 'message/delivery-status':
+            for b in (p.get_payload() if isinstance(p.get_payload(), list) else []):
+                d |= {x.lower() for x in RE_CORREO.findall(
+                    str(b.get('Final-Recipient', '') or b.get('Original-Recipient', '')))}
+    for h in msg.get_all('X-Failed-Recipients', []) or []:
+        d |= {x.lower() for x in RE_CORREO.findall(str(h))}
+    if not d:
+        d = {x.lower() for x in RE_CORREO.findall(diagnostico_de(msg))}
+    return {x for x in d if not re.search(r'@(codylife\.(net|com)|([\w-]+\.)*zoho\.\w+)$', x)
+            and not re.match(r'(mailer-daemon|postmaster|mail-daemon|mailerdaemon)@', x)}
+
+
+def es_de_mi_lista(est, msg, conocidos):
+    """El buzón es COMPARTIDO entre clubes y asociaciones (dos paradas falsas, 22/12): un rebote solo
+    cuenta para parar si iba a alguien de la lista de ESTA campaña. Si no se sabe a quién iba, cuenta."""
+    dest = destinatarios_devuelto(msg)
+    lista = ({x.lower() for x in conocidos} | {c['email'].lower() for c in est.contactos}
+             | {s['email'].lower() for s in est.supresion})
+    return not dest or bool(dest & lista)
+
+
 def tratar(est, msg, conocidos, cuenta):
     """Aplica lo que dice un correo del buzón: rebote, BAJA y respuesta suprimen."""
     clase, quienes = clasificar(msg, conocidos)
@@ -610,7 +640,7 @@ def tratar(est, msg, conocidos, cuenta):
     motivo = {'rebote': 'rebote', 'baja': 'baja', 'respuesta': 'respuesta'}.get(clase)
     if clase != 'zoho' and es_devuelto(msg):
         tipo = tipo_devuelto(msg)
-        cuenta['bloqueo'] += tipo == 'bloqueo'
+        cuenta['bloqueo'] += tipo == 'bloqueo' and es_de_mi_lista(est, msg, conocidos)
         if clase == 'rebote':
             motivo = MOTIVO_DEVUELTO[tipo]
     for q in quienes:

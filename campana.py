@@ -59,6 +59,10 @@ ESCALA = [30, 60]
 # Decisión de Juan (16/12/2026): 100 al día desde el viernes 18 SOLO si el jueves 17 se envió y no hubo
 # ningún rechazo ni aviso de Zoho. Si lo hubo, se queda en 60. Una incidencia posterior también baja a 60.
 SUBIDA = 100
+# Decisión de Juan (22/12/2026): 110 al día desde la tanda de las 13:00 del 22/12, mismos días de envío, para
+# tener margen antes del 7/01. Solo si sigue sin incidencias (si las hay, 60 como siempre).
+SUBIDA_22 = 110
+DIA_SUBIDA_22 = dt.date(2026, 12, 22)
 DIA_EXAMEN = dt.date(2026, 12, 17)
 PRIMER_DIA = dt.date(2026, 12, 14)
 ULTIMO_DIA = dt.date(2027, 1, 7)       # el cupón NAVIDAD20 caduca el 8/01
@@ -671,7 +675,9 @@ def cupo(dia, control, subida=False):
     if dia.isoformat() in cupos:
         return cupos[dia.isoformat()]
     if dia >= DIA_EXAMEN:                      # desde el jueves 17: 60, o 100 si el examen fue limpio
-        return SUBIDA if subida and dia > DIA_EXAMEN else ESCALA[-1]
+        if subida and dia > DIA_EXAMEN:
+            return SUBIDA_22 if dia >= DIA_SUBIDA_22 else SUBIDA
+        return ESCALA[-1]
     previos = sorted(d for d in cupos if d < dia.isoformat())
     if not previos:
         return ESCALA[0]

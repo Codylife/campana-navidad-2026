@@ -462,6 +462,9 @@ def son_de_github(ips):
 # ─── Qué dice cada correo devuelto (decisión de Juan, 16/12/2026) ──────────────────────────
 # «buzon»: no existe o está lleno. «bloqueo»: spam, reputación o bloqueo; para al primero.
 # «dudoso»: no se entiende; conserva el límite de antes. Si hay señales de las dos cosas, es bloqueo.
+# 22/12 (Juan): una dirección muerta («Relay access denied», 5.1.1, user unknown, does not exist) es rebote
+# aunque venga con un código 5.7.x; solo para una señal real (palabras de spam, bloqueo, lista negra,
+# reputación, política, límite) o un código de bloqueo SIN señal de dirección muerta.
 RE_D_BLOQUEO = re.compile(
     r'\b5\.7\.\d+|\b5\.1\.[78]\b|\b5\.4\.6\b|\b550[- ]+SC-00\d')
 RE_D_BLOQUEO_PALABRAS = re.compile(
@@ -477,7 +480,8 @@ RE_D_BUZON = re.compile(
     r'|\b(user|mailbox|address|account|recipient)\b[^\n]{0,80}?\b(not found|does ?n.?t exist|does not exist|'
     r'unavailable|couldn.t be found|could not be found|is disabled|is inactive)'
     r'|(mailbox|inbox|buz[oó]n)( is| est[aá])? (full|lleno)|over ?quota|quota (is )?exceeded|exceeded[^\n]{0,30}quota'
-    r'|out of storage|(buz[oó]n|usuario|direcci[oó]n|cuenta)\b[^\n]{0,60}\bno existe', re.I)
+    r'|out of storage|(buz[oó]n|usuario|direcci[oó]n|cuenta)\b[^\n]{0,60}\bno existe'
+    r'|relay access denied|relaying denied|relay not permitted', re.I)
 RE_D_COPIA = re.compile(r'^\s*-{3,}.*(copy|copia|original|returned|header|message).*$|^(return-path|received):', re.I | re.M)
 RE_D_SERVIDOR = re.compile(r'\b[\w\-]+(\.[\w\-]+)*\.[a-z]{2,}\b', re.I)
 
@@ -516,9 +520,11 @@ def tipo_devuelto(msg):
     if RE_D_LISTAS.search(t):
         return 'bloqueo'
     t = RE_D_SERVIDOR.sub(' ', RE_CORREO.sub(' ', t))     # «mx.antispam.example» no es un rechazo por spam
-    if RE_D_BLOQUEO.search(t) or RE_D_BLOQUEO_PALABRAS.search(t):
+    if RE_D_BLOQUEO_PALABRAS.search(t):
         return 'bloqueo'
-    return 'buzon' if RE_D_BUZON.search(t) else 'dudoso'
+    if RE_D_BUZON.search(t):
+        return 'buzon'
+    return 'bloqueo' if RE_D_BLOQUEO.search(t) else 'dudoso'
 
 
 MOTIVO_DEVUELTO = {'buzon': 'rebote', 'dudoso': 'rebote-dudoso', 'bloqueo': 'bloqueo'}

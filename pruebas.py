@@ -511,14 +511,21 @@ class Freno(Base):
              '550 5.1.1 <x@y.example>: Recipient address rejected: User unknown (in reply to RCPT TO command)',
              '550-5.1.1 The email account that you tried to reach does not exist.',
              '452 4.2.2 The recipient mailbox is over quota',
-             '550 No such user here (mx1.antispam.example)']
+             '550 No such user here (mx1.antispam.example)',
+             # Los dos del 22/12 que pararon la campaña sin ser spam:
+             '554 5.7.1 <info@asocia.example.org>: Relay access denied (mx.serviciodecorreo.es)',
+             '550-5.1.1 The email account that you tried to reach does not exist. Please try 550-5.1.1 '
+             'double-checking the recipient\'s email address for typos or 550-5.1.1 unnecessary spaces. '
+             'For more information, go to 550 5.1.1 https://support.google.com/mail/?p=NoSuchUser - gsmtp']
     BLOQUEO = ['554 -  5.1.8 Sender Address Blocked',
                '550 5.7.1 Unfortunately, messages from [136.143.169.17] weren\'t sent. Part of their network is on our block list (S3140).',
                '550-5.7.26 This mail is unauthenticated',
                '550 5.7.1 Our system has detected that this message is likely unsolicited mail',
                '554 5.7.1 Service unavailable; Client host blocked using zen.spamhaus.org',
                '550 Message rejected as spam', '550 rejected due to poor reputation', '550 5.4.6 Unusual sending activity',
-               '550 mailbox unavailable: blocked by policy']
+               '550 mailbox unavailable: blocked by policy',
+               '554 5.7.1 Relay access denied; client host blocked using zen.spamhaus.org',
+               '550 5.1.1 User unknown; message rejected as spam', '554 5.7.1 Message refused']
     DUDOSO = ['550 5.0.0 Error', '554 Transaction failed', '550 5.4.1 Recipient address rejected: Access denied']
 
     def test_que_es_cada_devuelto(self):

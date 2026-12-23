@@ -514,7 +514,8 @@ RE_D_BUZON = re.compile(
 RE_D_LLENO = re.compile(
     r'\b[45]\.2\.2\b|(mailbox|inbox|buz[oó]n)( is| est[aá])? (full|lleno)|over ?quota|quota (is )?exceeded'
     r'|exceeded[^\n]{0,30}quota|out of storage|insufficient (system )?storage', re.I)
-RE_D_COPIA = re.compile(r'^\s*-{3,}.*(copy|copia|original|returned|header|message).*$|^(return-path|received):', re.I | re.M)
+RE_D_COPIA = re.compile(r'^\s*-{3,}.*(copy|copia|original|returned|header|message).*$|^(return-path|received):'
+                       r'|original message headers:', re.I | re.M)     # Microsoft 365 pega ahí NUESTRAS cabeceras (23/12)
 RE_D_SERVIDOR = re.compile(r'\b[\w\-]+(\.[\w\-]+)*\.[a-z]{2,}\b', re.I)
 
 
@@ -527,7 +528,7 @@ def diagnostico_de(msg):
         if ct in ('message/rfc822', 'text/rfc822-headers'):
             return
         if ct == 'message/delivery-status':
-            partes.append(str(p))
+            partes.append(re.split('original message headers:', str(p), maxsplit=1, flags=re.I)[0])
         elif p.is_multipart():
             for h in p.get_payload():
                 ver(h)
@@ -769,7 +770,7 @@ def repasar_uno(est, msg, conocidos, n):
             n['nuevas malas'] += tipo != 'lleno' and est.suprimir(q, MOTIVO_DEVUELTO[tipo])
         if tipo != 'lleno':
             continue
-        if previa and (previa['motivo'] not in ('rebote', 'rebote-dudoso') or est.veces_enviado(q) != 1):
+        if previa and (previa['motivo'] not in ('rebote', 'rebote-dudoso', 'bloqueo') or est.veces_enviado(q) != 1):
             n['lleno que ya no se reintenta'] += previa['motivo'] != 'buzon-lleno'
             continue
         cuando = (parsedate_to_datetime(str(msg['Date'])).astimezone(TZ) if msg['Date'] else ahora()).isoformat(timespec='seconds')

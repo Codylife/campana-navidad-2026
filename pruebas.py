@@ -509,7 +509,10 @@ class Freno(Base):
     """Decisión de Juan, 16/12/2026."""
 
     LLENO = '552 5.2.2 Mailbox is full / Blocks limit exceeded / Inode limit exceeded'
-    LLENOS = [LLENO, '452 4.2.2 The recipient mailbox is over quota']
+    # El del 23/12: buzón lleno de Hotmail con las cabeceras de nuestro correo pegadas detrás («AntiSpam», «spf»).
+    LLENO_365 = ("The recipient's mailbox is full and can't accept messages now. Remote server returned '554 5.2.2 mailbox full; "
+                 "QuotaExceededException' Original message headers: X-MS-Exchange-AntiSpam-MessageData-0; spf=pass dkim=pass")
+    LLENOS = [LLENO, LLENO_365, '452 4.2.2 The recipient mailbox is over quota']
     BUZON = ['550 - 5.5.0 Requested action not taken: mailbox unavailable (S2017062302). [MI3PEPF00008495.eurprd03.prod.outlook.com]',
              '550 5.1.1 <x@y.example>: Recipient address rejected: User unknown (in reply to RCPT TO command)',
              '550-5.1.1 The email account that you tried to reach does not exist.',

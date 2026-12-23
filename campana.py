@@ -63,6 +63,8 @@ SUBIDA = 100
 # tener margen antes del 7/01. Solo si sigue sin incidencias (si las hay, 60 como siempre).
 SUBIDA_22 = 110
 DIA_SUBIDA_22 = dt.date(2026, 12, 22)
+# Decisión de Juan (23/12/2026, tras la tercera parada): 60 al día hasta el final, haya o no incidencias.
+DIA_VUELTA_60 = dt.date(2026, 12, 23)
 DIA_EXAMEN = dt.date(2026, 12, 17)
 PRIMER_DIA = dt.date(2026, 12, 14)
 ULTIMO_DIA = dt.date(2027, 1, 7)       # el cupón NAVIDAD20 caduca el 8/01
@@ -516,6 +518,10 @@ RE_D_LLENO = re.compile(
     r'|exceeded[^\n]{0,30}quota|out of storage|insufficient (system )?storage', re.I)
 RE_D_COPIA = re.compile(r'^\s*-{3,}.*(copy|copia|original|returned|header|message).*$|^(return-path|received):'
                        r'|original message headers:', re.I | re.M)     # Microsoft 365 pega ahí NUESTRAS cabeceras (23/12)
+# Zoho antepone a CUALQUIER rechazo una frase de relleno: «The reason for rejection can include email policies or
+# restrictions, anti-spam policies, and invalid email address or domain». No dice nada de este correo, y paró la
+# campaña el 23/12 por un buzón de Hotmail que no existe. Se quita: manda lo que dijo el servidor del destinatario.
+RE_D_GENERICO = re.compile(r'(the )?reasons? for (the )?(rejection|delay|failure|delivery failure) (can|may|could|might) (include|be)\b[^.]*\.', re.I)
 RE_D_SERVIDOR = re.compile(r'\b[\w\-]+(\.[\w\-]+)*\.[a-z]{2,}\b', re.I)
 
 
@@ -536,7 +542,7 @@ def diagnostico_de(msg):
             c = _contenido(p)
             partes.append(RE_D_COPIA.split(re.sub(r'<[^>@]+>', ' ', c) if ct == 'text/html' else c, maxsplit=1)[0])
     ver(msg)
-    return re.sub(r'\s+', ' ', ' '.join(partes))
+    return RE_D_GENERICO.sub(' ', re.sub(r'\s+', ' ', ' '.join(partes)))
 
 
 def es_devuelto(msg):
@@ -680,7 +686,8 @@ class CarpetaIlegible(Exception):
     """No se pudo abrir una carpeta del buzón: se para en error, nunca se da por vacía."""
 
 
-CARPETAS = ('INBOX', 'Notification', 'Correo no deseado')     # Zoho reparte ahí los devueltos
+# Zoho reparte los devueltos; desde el 23/12 un filtro de Juan los lleva a «Rebotes».
+CARPETAS = ('INBOX', 'Notification', 'Correo no deseado', 'Rebotes')
 
 
 def leer_buzon(est):
@@ -790,6 +797,8 @@ def cupo(dia, control, subida=False):
     cupos = control.get('cupos', {})
     if dia.isoformat() in cupos:
         return cupos[dia.isoformat()]
+    if dia >= DIA_VUELTA_60:
+        return ESCALA[-1]
     if dia >= DIA_EXAMEN:                      # desde el jueves 17: 60, o 100 si el examen fue limpio
         if subida and dia > DIA_EXAMEN:
             return SUBIDA_22 if dia >= DIA_SUBIDA_22 else SUBIDA
@@ -975,6 +984,50 @@ def resumen_texto(est, dia=None):
     return '\n'.join(lineas)
 
 
+def semana_texto(est, hoy):
+    """El resumen de los viernes para Juan (23/12): solo va por correo, porque lleva nombres."""
+    desde = hoy - dt.timedelta(days=6)
+    en_semana = lambda f: desde.isoformat() <= f[:10] <= hoy.isoformat()
+    quien = {x['email']: x for x in est.contactos}
+
+    def ficha(correo):
+        x = quien.get(correo, {})
+        return f"· {x.get('nombre') or '(sin nombre)'} ({x.get('provincia') or 'provincia sin apuntar'}) — {correo}"
+    nuevos = [s for s in est.supresion if en_semana(s['fecha_hora'])]
+    lista = lambda motivos: [ficha(s['email']) for s in nuevos if s['motivo'] in motivos]
+    respuestas, bajas, llenos = lista(('respuesta',)), lista(('baja',)), lista(('buzon-lleno',))
+    # Cada asociación tiene un solo correo en la lista: si no sirve, se queda sin contacto.
+    sin = lista(tuple(m for m in MOTIVOS_REBOTE if m != 'buzon-lleno'))
+    enviados = lambda filas: sum(1 for r in filas if r['resultado'] == 'enviado')
+    total_reb = sum(1 for s in est.supresion if s['motivo'] in MOTIVOS_REBOTE)
+    bloque = lambda titulo, l: ['', f'{titulo}: {len(l)}'] + (l or ['· ninguna'])
+    t = [f'Semana del {desde:%d/%m} al {hoy:%d/%m}', '',
+         f"Enviados: {enviados([r for r in est.registro if en_semana(r['dia'])])} (en total, {enviados(est.registro)} de {len(est.contactos)})",
+         f'Rebotes: {len(sin) + len(llenos)} (en total, {total_reb})',
+         f'Bajas: {len(bajas)}', f'Respuestas de personas: {len(respuestas)}', f'Pendientes: {len(est.pendientes())}',
+         'Estado: ' + (f"PARADA ({est.control.get('motivo', '')})" if est.control.get('parado') else 'en marcha')]
+    t += bloque('Han respondido', respuestas) + bloque('Han pedido la baja', bajas)
+    t += bloque('Se han quedado sin contacto (hay que buscarles otro correo)', sin)
+    t += bloque('Buzón lleno (se les vuelve a escribir una vez a los 3 días)', llenos)
+    return '\n'.join(t)
+
+
+def orden_resumen_semanal(leer=None):
+    """Cada viernes, también festivo. Lee antes el buzón, y si hay un bloqueo de verdad, para la campaña."""
+    est = Estado()
+    hoy = dt.date.fromisoformat(os.environ['CAMPANA_DIA']) if os.environ.get('CAMPANA_DIA') else ahora().date()
+    if hoy > ULTIMO_DIA + dt.timedelta(days=8):
+        print('La campaña acabó hace más de una semana: ya no hay resumen.')
+        return
+    c = (leer or leer_buzon)(est)
+    est.guardar()
+    ok = avisar(f'Resumen semanal del {hoy:%d/%m}', semana_texto(est, hoy))
+    if (c.get('zoho') or c.get('bloqueo')) and not est.control.get('parado'):
+        parar(est, 'aviso de Zoho o correo devuelto por spam o bloqueo', resumen_texto(est), zoho=True)
+    if not ok:
+        raise SystemExit('No se pudo enviar el resumen semanal.')
+
+
 def orden_buzon():
     est = Estado()
     c = leer_buzon(est)
@@ -1071,6 +1124,8 @@ def main(a):
         orden_estado()
     elif o == 'repasar-rebotes':
         orden_repasar_rebotes()
+    elif o == 'resumen-semanal':
+        orden_resumen_semanal()
     elif o == 'reanudar':
         orden_reanudar()
     else:

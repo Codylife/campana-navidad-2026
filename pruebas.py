@@ -80,8 +80,8 @@ class Calendario(Base):
         self.autorizar()
         for fecha, n in {'2026-12-11': 0, '2026-12-12': 0, '2026-12-14': 30, '2026-12-15': 0, '2026-12-16': 0,
                          '2026-12-17': 60, '2026-12-18': 100, '2026-12-19': 0, '2026-12-20': 0, '2026-12-21': 100,
-                         '2026-12-24': 0, '2026-12-25': 0, '2026-12-28': 110, '2026-12-31': 0, '2027-01-01': 0,
-                         '2027-01-04': 110, '2027-01-06': 0, '2027-01-08': 0}.items():
+                         '2026-12-24': 0, '2026-12-25': 0, '2026-12-28': 60, '2026-12-31': 0, '2027-01-01': 0,
+                         '2027-01-04': 60, '2027-01-06': 0, '2027-01-08': 0}.items():
             antes = len(self.enviados)
             self.dia(fecha)
             self.assertEqual(len(self.enviados) - antes, n, fecha)
@@ -627,6 +627,64 @@ Subject: Undelivered Mail Returned to Sender
         self.assertTrue(C.Estado().control['parado'])
 
 
+ZOHO_23_12 = """Delivery failed as the recipient server rejected the email. The recipient server rejected the email. The reason for
+rejection can include email policies or restrictions, anti-spam policies, and invalid email address or domain. Learn more
+about the reasons for email delivery failure. """
+
+
+class FraseDeRelleno(unittest.TestCase):
+    """23/12: la frase genérica de Zoho paró la campaña por un buzón que no existe."""
+    def tipo(self, motivo):
+        return C.tipo_devuelto(devuelto(ZOHO_23_12 + motivo))
+
+    def test_manda_lo_que_dice_el_servidor(self):
+        self.assertEqual(self.tipo('550 5.5.0 Requested action not taken: mailbox unavailable (S2017062302).'), 'buzon')
+        self.assertEqual(self.tipo('550 5.1.1 User unknown in virtual mailbox table'), 'buzon')
+        self.assertEqual(self.tipo('554 5.2.2 mailbox full'), 'lleno' if hasattr(C, 'RE_D_LLENO') else 'buzon')
+        self.assertEqual(self.tipo('421 4.4.1 Host not reachable'), 'dudoso')
+
+    def test_un_bloqueo_de_verdad_sigue_parando(self):
+        for motivo in ('550 5.7.1 Message rejected as spam', '550 5.7.1 Unfortunately, messages from [1.2.3.4] were not sent. block list (S3140)',
+                       '554 5.7.1 Service unavailable; Client host blocked using Spamhaus', '421 4.7.0 our system has detected an unusual rate of unsolicited mail',
+                       '550 5.7.26 unauthenticated sender, DMARC policy', '550 anti-spam policy violation'):
+            self.assertEqual(self.tipo(motivo), 'bloqueo', motivo)
+
+
+class ResumenSemanal(Base):
+    def prepara(self, leer):
+        est = C.Estado()
+        est.registro = [{'fecha_hora': '', 'dia': d, 'email': f'asoc{i}@example.org', 'plantilla': 'general', 'resultado': 'enviado', 'detalle': ''}
+                        for i, d in ((1, '2026-12-17'), (2, '2026-12-21'), (3, '2026-12-22'), (4, '2026-12-23'), (5, '2026-12-23'))]
+        est.supresion = [{'email': f'asoc{i}@example.org', 'motivo': m, 'fecha_hora': f + 'T10:00:00+01:00'}
+                         for i, m, f in ((1, 'rebote', '2026-12-18'), (2, 'respuesta', '2026-12-22'), (3, 'rebote', '2026-12-23'), (4, 'buzon-lleno', '2026-12-23'), (5, 'baja', '2026-12-24'))]
+        est.contactos[1]['nombre'], est.contactos[2]['nombre'] = 'La que responde', 'La que no existe'
+        C.escribir_csv('contactos', est.contactos, C.C_CONTACTOS)
+        est.guardar()
+        os.environ['CAMPANA_DIA'] = '2026-12-25'
+        C.orden_resumen_semanal(leer=leer)
+
+    def test_cuenta_solo_la_semana_y_dice_quien(self):
+        self.prepara(lambda est: {})
+        t = self.cuerpos[0]
+        for trozo in ('Enviados: 4 (en total, 5 de', 'Rebotes: 2 (en total, 3)', 'Bajas: 1', 'Respuestas de personas: 1',
+                      'La que responde', 'asoc2@example.org', 'La que no existe'):
+            self.assertIn(trozo, t)
+        self.assertNotIn('asoc1@example.org', t)
+        self.assertLess(t.index('Se han quedado sin contacto'), t.index('La que no existe'))
+        self.assertEqual(self.avisos, ['Resumen semanal del 25/12'])
+
+    def test_si_al_leer_hay_un_bloqueo_para(self):
+        with self.assertRaises(SystemExit):
+            self.prepara(lambda est: {'bloqueo': 1})
+        self.assertTrue(C.Estado().control['parado'])
+        self.assertEqual(len(self.avisos), 2)
+
+    def test_acabada_la_campana_se_calla(self):
+        os.environ['CAMPANA_DIA'] = '2027-01-22'
+        C.orden_resumen_semanal(leer=lambda est: self.fail('no debe leer'))
+        self.assertEqual(self.avisos, [])
+
+
 class ImapFalso:
     """Un buzón con carpetas; guarda qué se ha leído."""
     def __init__(self, carpetas):
@@ -674,15 +732,15 @@ class Carpetas(Base):
         return est, primera
 
     def test_ve_un_bloqueo_en_cualquiera_de_las_tres(self):
-        for carpeta in ('INBOX', 'Notification', 'Correo no deseado'):
+        for carpeta in ('INBOX', 'Notification', 'Correo no deseado', 'Rebotes'):
             with self.subTest(carpeta=carpeta):
-                c = {'INBOX': {}, 'Notification': {}, 'Correo no deseado': {}}
+                c = {'INBOX': {}, 'Notification': {}, 'Correo no deseado': {}, 'Rebotes': {}}
                 c[carpeta] = {7: devuelto('550 5.7.1 blocked', de='MAILER-DAEMON@mx.example.com')}
                 _, cuenta = self.leer(c)
                 self.assertEqual(cuenta['bloqueo'], 1)
 
     def test_cada_carpeta_lleva_su_marca(self):
-        est, _ = self.leer({'INBOX': {9: devuelto(Freno.LLENO)}, 'Notification': {2: devuelto(Freno.LLENO)}, 'Correo no deseado': {}})
+        est, _ = self.leer({'INBOX': {9: devuelto(Freno.LLENO)}, 'Notification': {2: devuelto(Freno.LLENO)}, 'Correo no deseado': {}, 'Rebotes': {}})
         self.assertEqual(est.control['ultimo_uid'], 9)
         self.assertEqual(est.control['carpetas']['Notification']['ultimo_uid'], 2)
 

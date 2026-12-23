@@ -16,12 +16,13 @@ on:
     - cron: '30 7 * * 1-5'    # 8:30 en España: espera a las 9:00 y envía unas 5 h
     - cron: '0 12 * * 1-5'    # sigue donde se quedó la primera (hace cola si aún corre)
     - cron: '0 17 * * 1-5'    # remate hasta las 20:00
+    - cron: '15 19 * * 5'     # viernes 20:15: resumen de la semana para Juan (también en festivo)
   workflow_dispatch:
     inputs:
       orden:
         description: 'estado (recuentos) · buzon (leer rebotes y bajas) · dia (envío del día) · reanudar (quitar una parada)'
         type: choice
-        options: [estado, buzon, dia, reanudar, prueba-avisos, repasar-rebotes]
+        options: [estado, buzon, dia, reanudar, prueba-avisos, repasar-rebotes, resumen-semanal]
         default: estado
 
 permissions:
@@ -56,7 +57,7 @@ jobs:
           fi
           git config user.name  'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          python3 campana.py "${{ inputs.orden || 'dia' }}"
+          python3 campana.py "${{ inputs.orden || (github.event.schedule == '15 19 * * 5' && 'resumen-semanal') || 'dia' }}"
 
       - name: Guardar el estado (también si el paso anterior falló o se canceló)
         if: always()

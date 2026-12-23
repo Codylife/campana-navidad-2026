@@ -21,7 +21,7 @@ on:
       orden:
         description: 'estado (recuentos) · buzon (leer rebotes y bajas) · dia (envío del día) · reanudar (quitar una parada)'
         type: choice
-        options: [estado, buzon, dia, reanudar, prueba-avisos]
+        options: [estado, buzon, dia, reanudar, prueba-avisos, repasar-rebotes]
         default: estado
 
 permissions:

@@ -17,6 +17,9 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import campana as C  # noqa: E402
 
+# Mismo cifrado con menos vueltas: con las 200.000 de verdad la batería tardaba 14 minutos.
+C.OPENSSL = [('1000' if x == '200000' else x) for x in C.OPENSSL]
+
 N_CONTACTOS = 600
 
 
@@ -506,11 +509,10 @@ class Freno(Base):
     """Decisión de Juan, 16/12/2026."""
 
     LLENO = '552 5.2.2 Mailbox is full / Blocks limit exceeded / Inode limit exceeded'
-    BUZON = [LLENO,
-             '550 - 5.5.0 Requested action not taken: mailbox unavailable (S2017062302). [MI3PEPF00008495.eurprd03.prod.outlook.com]',
+    LLENOS = [LLENO, '452 4.2.2 The recipient mailbox is over quota']
+    BUZON = ['550 - 5.5.0 Requested action not taken: mailbox unavailable (S2017062302). [MI3PEPF00008495.eurprd03.prod.outlook.com]',
              '550 5.1.1 <x@y.example>: Recipient address rejected: User unknown (in reply to RCPT TO command)',
              '550-5.1.1 The email account that you tried to reach does not exist.',
-             '452 4.2.2 The recipient mailbox is over quota',
              '550 No such user here (mx1.antispam.example)',
              # Los dos del 22/12 que pararon la campaña sin ser spam:
              '554 5.7.1 <info@asocia.example.org>: Relay access denied (mx.serviciodecorreo.es)',
@@ -530,7 +532,7 @@ class Freno(Base):
     DUDOSO = ['550 5.0.0 Error', '554 Transaction failed', '550 5.4.1 Recipient address rejected: Access denied']
 
     def test_que_es_cada_devuelto(self):
-        for tipo, casos in (('buzon', self.BUZON), ('bloqueo', self.BLOQUEO), ('dudoso', self.DUDOSO)):
+        for tipo, casos in (('buzon', self.BUZON), ('lleno', self.LLENOS), ('bloqueo', self.BLOQUEO), ('dudoso', self.DUDOSO)):
             for caso in casos:
                 for de in ('mailer-daemon@mail.zoho.eu', 'MAILER-DAEMON@mx.example.com'):
                     with self.subTest(tipo=tipo, caso=caso, de=de):
@@ -544,10 +546,10 @@ class Freno(Base):
         return est, cuenta
 
     def test_lleno_o_inexistente_suprime_y_no_es_aviso_de_zoho(self):
-        for caso in self.BUZON:
+        for caso, motivo in [(c, 'rebote') for c in self.BUZON] + [(c, 'buzon-lleno') for c in self.LLENOS]:
             with self.subTest(caso=caso):
                 est, c = self._tratar(devuelto(caso))
-                self.assertEqual([(s['email'], s['motivo']) for s in est.supresion], [('info@asocia.example.org', 'rebote')])
+                self.assertEqual([(s['email'], s['motivo']) for s in est.supresion], [('info@asocia.example.org', motivo)])
                 self.assertEqual((c['zoho'], c['bloqueo']), (0, 0))
 
     def test_todo_bloqueo_devuelto_se_cuenta_para_parar(self):
@@ -713,6 +715,99 @@ class Cifrado(Base):
         for f in os.listdir(self.tmp.name):
             with open(os.path.join(self.tmp.name, f), 'rb') as fh:
                 self.assertNotIn(b'example.org', fh.read())
+
+
+class BuzonLleno(Base):
+    """Decisión de Juan (23/12): no existe → nunca más; buzón lleno → un reintento a los 3 días, y si rebota, mala."""
+    LLENO = '552 5.2.2 Mailbox is full / Blocks limit exceeded / Inode limit exceeded'
+    MUERTA = '550 5.1.1 user unknown'
+
+    def setUp(self):
+        super().setUp()
+        self.autorizar()
+        self._ahora = C.ahora
+        self.reloj('2026-12-17')
+
+    def tearDown(self):
+        C.ahora = self._ahora
+        super().tearDown()
+
+    def reloj(self, dia, hora=12):
+        C.ahora = lambda: dt.datetime.combine(dt.date.fromisoformat(dia), dt.time(hora), C.TZ)
+
+    def llega(self, motivo, correo='asoc1@example.org'):
+        est = C.Estado()
+        cuenta = dict.fromkeys(('zoho', 'bloqueo', 'rebote', 'baja', 'respuesta', 'automatica', 'otro', 'nuevos_suprimidos'), 0)
+        C.tratar(est, motivo if not isinstance(motivo, str) else devuelto(motivo, destino=correo), set(est.enviados()), cuenta)
+        est.guardar()
+        return cuenta
+
+    def motivo(self, correo='asoc1@example.org'):
+        return next((s['motivo'] for s in C.Estado().supresion if s['email'] == correo), None)
+
+    def veces(self, correo='asoc1@example.org'):
+        return sum(1 for d, _ in self.enviados if d == correo)
+
+    def dias(self, *dd):
+        for d in dd:
+            self.reloj(d)
+            self.dia(d)
+
+    def test_no_existe_nunca_mas(self):
+        self.dias('2026-12-17')
+        self.llega(self.MUERTA)
+        self.dias('2026-12-18', '2026-12-21', '2026-12-22', '2026-12-28')
+        self.assertEqual((self.veces(), self.motivo()), (1, 'rebote'))
+
+    def test_lleno_un_solo_reintento_a_los_tres_dias(self):
+        self.dias('2026-12-17')
+        c = self.llega(self.LLENO)
+        self.assertEqual((c['zoho'], c['bloqueo'], self.motivo()), (0, 0, 'buzon-lleno'))
+        self.llega(self.LLENO)                          # un segundo aviso del mismo envío no lo condena
+        self.assertEqual(self.motivo(), 'buzon-lleno')
+        self.dias('2026-12-18')
+        self.assertEqual(self.veces(), 1)               # todavía no
+        self.dias('2026-12-21', '2026-12-22', '2026-12-28')
+        self.assertEqual(self.veces(), 2)               # uno, y solo uno
+        self.llega(self.LLENO)
+        self.assertEqual(self.motivo(), 'rebote')
+        self.dias('2026-12-29', '2026-12-30', '2027-01-04')
+        self.assertEqual(self.veces(), 2)
+
+    def test_el_reintento_no_cuenta_como_rebote_antes_de_rebotar(self):
+        self.dias('2026-12-17')
+        self.llega(self.LLENO)
+        self.assertEqual(C.Estado().rebotes_de(dt.date(2026, 12, 17))[0], 1)
+        self.dias('2026-12-18', '2026-12-21')
+        self.assertEqual(C.Estado().rebotes_de(dt.date(2026, 12, 21))[0], 0)
+
+    def test_una_baja_manda_sobre_el_buzon_lleno(self):
+        self.dias('2026-12-17')
+        self.llega(self.LLENO)
+        self.llega(msg('From: asoc1@example.org\nTo: asociaciones@codylife.net\nSubject: BAJA\n\nBAJA'))
+        self.dias('2026-12-21', '2026-12-28')
+        self.assertEqual((self.veces(), self.motivo()), (1, 'baja'))
+
+    def test_repaso_de_lo_que_ya_habia_llegado(self):
+        self.dias('2026-12-17')
+        est = C.Estado()
+        for c in ('asoc1@example.org', 'asoc2@example.org', 'asoc3@example.org'):
+            est.suprimir(c, 'baja' if c.startswith('asoc3') else 'rebote')   # así los dejaba la regla vieja
+        n = dict.fromkeys(('devueltos', 'no existe', 'lleno', 'lleno que ya no se reintenta', 'bloqueo', 'dudoso',
+                           'de otra lista', 'nuevas malas', 'pasan a reintento'), 0)
+        for motivo, c in ((self.LLENO, 1), (self.MUERTA, 2), (self.LLENO, 3), (self.MUERTA, 4), (self.LLENO, 9999)):
+            C.repasar_uno(est, devuelto(motivo, destino=f'asoc{c}@example.org'), set(est.enviados()), n)
+        est.guardar()
+        self.assertEqual([self.motivo(f'asoc{i}@example.org') for i in (1, 2, 3, 4)], ['buzon-lleno', 'rebote', 'baja', 'rebote'])
+        self.assertEqual((n['pasan a reintento'], n['nuevas malas'], n['de otra lista']), (1, 1, 1))
+
+
+class Textos(unittest.TestCase):
+    def test_siempre_identificador_nunca_pulsera(self):
+        for f in ('correo-general.html', 'correo-general.txt', 'correo-ninos.html', 'correo-ninos.txt'):
+            t = open(os.path.join(C.AQUI, f), encoding='utf-8').read().lower()
+            for palabra in ('pulsera', 'pulseira', 'brazalete'):
+                self.assertNotIn(palabra, t, f)
 
 
 if __name__ == '__main__':

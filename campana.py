@@ -41,7 +41,7 @@ import sys
 import time
 import urllib.request
 from email.message import EmailMessage
-from email.utils import formatdate, make_msgid, parseaddr
+from email.utils import formatdate, make_msgid, parseaddr, parsedate_to_datetime
 from zoneinfo import ZoneInfo
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
@@ -155,7 +155,10 @@ C_CONTACTOS = ['orden', 'email', 'nombre', 'tema', 'provincia', 'plantilla', 'fi
 C_REGISTRO = ['fecha_hora', 'dia', 'email', 'plantilla', 'resultado', 'detalle']
 C_SUPRESION = ['email', 'motivo', 'fecha_hora']
 
-MOTIVOS_REBOTE = ('rebote', 'rechazo', 'rebote-dudoso', 'bloqueo')
+MOTIVOS_REBOTE = ('rebote', 'rechazo', 'rebote-dudoso', 'bloqueo', 'buzon-lleno')
+# Decisión de Juan (23/12): dirección que no existe, mala para siempre. Buzón lleno: UN reintento a los
+# 3 días y, si vuelve a rebotar, mala. Una BAJA o una respuesta manda siempre sobre «buzón lleno».
+DIAS_REINTENTO = 3
 
 
 class Estado:
@@ -178,10 +181,27 @@ class Estado:
 
     def suprimir(self, correo, motivo):
         correo = correo.lower()
-        if correo not in self.suprimidos():
+        previa = next((s for s in self.supresion if s['email'] == correo), None)
+        if previa and previa['motivo'] == 'buzon-lleno':
+            if motivo == 'buzon-lleno':
+                if self.veces_enviado(correo) < 2:
+                    return False                   # otro aviso del mismo envío: sigue esperando su reintento
+                motivo = 'rebote'                  # ya se reintentó y sigue lleno: mala
+            previa.update(motivo=motivo, fecha_hora=ahora().isoformat(timespec='seconds'))
+            return True
+        if not previa:
             self.supresion.append({'email': correo, 'motivo': motivo, 'fecha_hora': ahora().isoformat(timespec='seconds')})
             return True
         return False
+
+    def veces_enviado(self, correo):
+        return sum(1 for r in self.registro if r['email'] == correo and r['resultado'] in ('enviado', 'rechazado'))
+
+    def reintentos(self):
+        """Buzones llenos hace 3 días o más a los que solo se ha escrito una vez."""
+        limite = (ahora() - dt.timedelta(days=DIAS_REINTENTO)).isoformat(timespec='seconds')
+        return {s['email'] for s in self.supresion if s['motivo'] == 'buzon-lleno'
+                and s['fecha_hora'] <= limite and self.veces_enviado(s['email']) == 1}
 
     def ya_tratados(self):
         """Direcciones a las que ya se intentó enviar (enviado o rechazado): no se repiten nunca."""
@@ -191,7 +211,7 @@ class Estado:
         return {r['email']: r['dia'] for r in self.registro if r['resultado'] in ('enviado', 'rechazado')}
 
     def pendientes(self):
-        quitar = self.ya_tratados() | self.suprimidos()
+        quitar = (self.ya_tratados() | self.suprimidos()) - self.reintentos()
         return [c for c in sorted(self.contactos, key=lambda c: int(c['orden'])) if c['email'] not in quitar]
 
     def motivo_para_no_subir(self):
@@ -214,7 +234,9 @@ class Estado:
         """Rebotes (por buzón o rechazados por Zoho) de los envíos de ese día, y cuántos se intentaron."""
         d = dia.isoformat()
         intentados = {r['email'] for r in self.registro if r['dia'] == d and r['resultado'] in ('enviado', 'rechazado')}
-        rebotes = {s['email'] for s in self.supresion if s['motivo'] in MOTIVOS_REBOTE} & intentados
+        # Un buzón lleno de otro día no cuenta como rebote del día en que se le reintenta.
+        rebotes = {s['email'] for s in self.supresion if s['motivo'] in MOTIVOS_REBOTE
+                   and (s['motivo'] != 'buzon-lleno' or s['fecha_hora'][:10] >= d)} & intentados
         return len(rebotes), len(intentados)
 
     def dudosos_de(self, dia):
@@ -489,6 +511,9 @@ RE_D_BUZON = re.compile(
     r'|(mailbox|inbox|buz[oó]n)( is| est[aá])? (full|lleno)|over ?quota|quota (is )?exceeded|exceeded[^\n]{0,30}quota'
     r'|out of storage|(buz[oó]n|usuario|direcci[oó]n|cuenta)\b[^\n]{0,60}\bno existe'
     r'|relay access denied|relaying denied|relay not permitted', re.I)
+RE_D_LLENO = re.compile(
+    r'\b[45]\.2\.2\b|(mailbox|inbox|buz[oó]n)( is| est[aá])? (full|lleno)|over ?quota|quota (is )?exceeded'
+    r'|exceeded[^\n]{0,30}quota|out of storage|insufficient (system )?storage', re.I)
 RE_D_COPIA = re.compile(r'^\s*-{3,}.*(copy|copia|original|returned|header|message).*$|^(return-path|received):', re.I | re.M)
 RE_D_SERVIDOR = re.compile(r'\b[\w\-]+(\.[\w\-]+)*\.[a-z]{2,}\b', re.I)
 
@@ -522,7 +547,7 @@ def es_devuelto(msg):
 
 
 def tipo_devuelto(msg):
-    """'buzon' | 'bloqueo' | 'dudoso' de un correo devuelto."""
+    """'buzon' (no existe) | 'lleno' | 'bloqueo' | 'dudoso' de un correo devuelto."""
     t = diagnostico_de(msg)
     if RE_D_LISTAS.search(t):
         return 'bloqueo'
@@ -531,12 +556,14 @@ def tipo_devuelto(msg):
     t = RE_D_SERVIDOR.sub(' ', RE_CORREO.sub(' ', t))     # «mx.antispam.example» no es un rechazo por spam
     if RE_D_BLOQUEO_PALABRAS.search(t):
         return 'bloqueo'
+    if RE_D_LLENO.search(t):
+        return 'lleno'
     if RE_D_BUZON.search(t):
         return 'buzon'
     return 'bloqueo' if RE_D_BLOQUEO.search(t) else 'dudoso'
 
 
-MOTIVO_DEVUELTO = {'buzon': 'rebote', 'dudoso': 'rebote-dudoso', 'bloqueo': 'bloqueo'}
+MOTIVO_DEVUELTO = {'buzon': 'rebote', 'lleno': 'buzon-lleno', 'dudoso': 'rebote-dudoso', 'bloqueo': 'bloqueo'}
 
 
 def clasificar(msg, conocidos):
@@ -552,7 +579,7 @@ def clasificar(msg, conocidos):
 
     de_zoho = RE_DE_ZOHO.search(de) is not None and de not in conocidos
     # «Mailbox is full / Blocks limit exceeded» es un buzón lleno, no un límite de Zoho.
-    buzon = es_devuelto(msg) and tipo_devuelto(msg) == 'buzon'
+    buzon = es_devuelto(msg) and tipo_devuelto(msg) in ('buzon', 'lleno')
     if de_zoho and not buzon and RE_BLOQUEO.search(asunto + '\n' + texto_de(msg)):
         return 'zoho', []
     if de_zoho and RE_ACCESO.search(asunto):
@@ -693,6 +720,64 @@ def leer_buzon(est):
         except Exception:  # noqa: BLE001
             pass
     return cuenta
+
+
+def orden_repasar_rebotes():
+    """Relee TODOS los devueltos de la campaña (solo lectura) y aplica la regla del 23/12 a los que ya llegaron.
+    Un buzón lleno que se había dado por malo pasa a esperar su reintento, contado desde que rebotó."""
+    est = Estado()
+    conocidos = set(est.enviados())
+    n = {'devueltos': 0, 'no existe': 0, 'lleno': 0, 'lleno que ya no se reintenta': 0, 'bloqueo': 0, 'dudoso': 0, 'de otra lista': 0,
+         'nuevas malas': 0, 'pasan a reintento': 0}
+    im = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PUERTO, ssl_context=ssl.create_default_context())
+    try:
+        im.login(REMITE, contrasena_zoho())
+        for carpeta in CARPETAS:
+            if im.select(f'"{carpeta}"', readonly=True)[0] != 'OK':
+                raise CarpetaIlegible(carpeta)
+            ok, datos = im.uid('search', None, f'SINCE {dt.date(2026, 12, 9):%d-%b-%Y}')
+            if ok != 'OK':
+                raise CarpetaIlegible(carpeta)
+            for uid in (datos[0] or b'').split():
+                _, d = im.uid('fetch', uid.decode(), '(BODY.PEEK[])')
+                crudo = next((x[1] for x in d if isinstance(x, tuple)), None)
+                if crudo:
+                    repasar_uno(est, email.message_from_bytes(crudo, policy=email.policy.default), conocidos, n)
+    finally:
+        try:
+            im.logout()
+        except Exception:  # noqa: BLE001
+            pass
+    est.guardar()
+    print('Repaso:', json.dumps(n, ensure_ascii=False))
+
+
+def repasar_uno(est, msg, conocidos, n):
+    if not es_devuelto(msg):
+        return
+    clase, dest = clasificar(msg, conocidos)       # los avisos de retraso no son devoluciones
+    n['devueltos'] += 1
+    dest = dest if clase == 'rebote' else []
+    if not dest:
+        n['de otra lista'] += 1
+        return
+    tipo = tipo_devuelto(msg)
+    n[{'buzon': 'no existe'}.get(tipo, tipo)] += 1
+    for q in dest:
+        previa = next((s for s in est.supresion if s['email'] == q), None)
+        if not previa:
+            n['nuevas malas'] += tipo != 'lleno' and est.suprimir(q, MOTIVO_DEVUELTO[tipo])
+        if tipo != 'lleno':
+            continue
+        if previa and (previa['motivo'] not in ('rebote', 'rebote-dudoso') or est.veces_enviado(q) != 1):
+            n['lleno que ya no se reintenta'] += previa['motivo'] != 'buzon-lleno'
+            continue
+        cuando = (parsedate_to_datetime(str(msg['Date'])).astimezone(TZ) if msg['Date'] else ahora()).isoformat(timespec='seconds')
+        if not previa:
+            previa = {'email': q}
+            est.supresion.append(previa)
+        previa.update(motivo='buzon-lleno', fecha_hora=cuando)
+        n['pasan a reintento'] += 1
 
 
 # ─── Calendario ────────────────────────────────────────────────────────────────────────────
@@ -983,6 +1068,8 @@ def main(a):
         orden_prueba_avisos()
     elif o == 'estado':
         orden_estado()
+    elif o == 'repasar-rebotes':
+        orden_repasar_rebotes()
     elif o == 'reanudar':
         orden_reanudar()
     else:
